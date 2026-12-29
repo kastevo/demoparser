@@ -52,6 +52,8 @@ pub struct InputHistory {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UserCmdSubtickMove {
+    /// The demo tick its command ran on. Before the row's own tick when the demo lacks ticks in between.
+    pub tick: i32,
     pub when: f32,
     pub button: u64,
     pub pressed: bool,

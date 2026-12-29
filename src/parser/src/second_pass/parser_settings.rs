@@ -125,6 +125,10 @@ pub struct SecondPassParser<'a> {
     pub last_tick: i32,
     pub parse_usercmd: bool,
     pub usercmd_baselines: AHashMap<i32, CsgoUserCmdPb>,
+    /// The entities that got subtick moves from the last packet.
+    pub usercmd_entities: Vec<i32>,
+    /// How far the server's tick count is ahead of the demo's. The same all through a demo.
+    pub server_ticks_ahead: Option<i32>,
     pub list_props: bool,
 }
 #[derive(Debug, Clone)]
@@ -227,6 +231,8 @@ impl<'a> SecondPassParser<'a> {
             uniq_prop_names: AHashSet::default(),
             parse_usercmd: contains_usercmd_prop(&first_pass_output.settings.wanted_player_props),
             usercmd_baselines: AHashMap::default(),
+            usercmd_entities: vec![],
+            server_ticks_ahead: None,
             last_tick: 0,
             start_end_offset: start_end_offset,
             order_by_steamid: first_pass_output.order_by_steamid,

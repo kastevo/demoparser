@@ -226,6 +226,12 @@ impl<'a> SecondPassParser<'a> {
             Err(_) => return Err(DemoParserError::MalformedMessage),
             Ok(msg) => msg,
         };
+        // Moves belong to the rows of the packet they came in. Later rows must not show them again.
+        for entity_id in std::mem::take(&mut self.usercmd_entities) {
+            if let Some(Some(ent)) = self.entities.get_mut(entity_id as usize) {
+                ent.props.remove(&USERCMD_SUBTICK_MOVES_BASEID);
+            }
+        }
         let mut bitreader = Bitreader::new(msg.data());
         self.parse_packet_from_bitreader(&mut bitreader, buf, true, false)?;
         Ok(())
@@ -326,12 +332,13 @@ impl<'a> SecondPassParser<'a> {
                 continue;
             };
             self.usercmd_baselines.insert(player_slot, next.clone());
-            self.apply_user_cmd(&next);
+            let tick = self.server_ticks_ahead.map_or(self.tick, |ahead| cmd.server_tick_executed() - ahead);
+            self.apply_user_cmd(&next, tick);
         }
         Ok(())
     }
 
-    fn apply_user_cmd(&mut self, user_cmd: &CsgoUserCmdPb) {
+    fn apply_user_cmd(&mut self, user_cmd: &CsgoUserCmdPb, tick: i32) {
         let Some(base) = user_cmd.base.as_ref() else {
             return;
         };
@@ -357,10 +364,11 @@ impl<'a> SecondPassParser<'a> {
             })
             .collect();
         ent.props.insert(USERCMD_INPUT_HISTORY_BASEID, Variant::InputHistory(history));
-        let subtick_moves = base
+        let subtick_moves: Vec<_> = base
             .subtick_moves
             .iter()
             .map(|subtick| UserCmdSubtickMove {
+                tick,
                 when: subtick.when(),
                 button: subtick.button(),
                 pressed: subtick.pressed(),
@@ -370,8 +378,15 @@ impl<'a> SecondPassParser<'a> {
                 yaw_delta: subtick.yaw_delta(),
             })
             .collect();
-        ent.props
-            .insert(USERCMD_SUBTICK_MOVES_BASEID, Variant::UserCmdSubtickMoves(subtick_moves));
+        // The packet after missing ticks also holds the commands that ran on them, so there can be several.
+        match ent.props.get_mut(&USERCMD_SUBTICK_MOVES_BASEID) {
+            Some(Variant::UserCmdSubtickMoves(earlier)) => earlier.extend(subtick_moves),
+            _ => {
+                ent.props
+                    .insert(USERCMD_SUBTICK_MOVES_BASEID, Variant::UserCmdSubtickMoves(subtick_moves));
+                self.usercmd_entities.push(entity_id);
+            }
+        }
         ent.props.insert(USERCMD_LEFTMOVE, Variant::F32(base.leftmove()));
         ent.props.insert(USERCMD_FORWARDMOVE, Variant::F32(base.forwardmove()));
         ent.props.insert(USERCMD_IMPULSE, Variant::I32(base.impulse()));
@@ -423,6 +438,7 @@ impl<'a> SecondPassParser<'a> {
             Err(_) => return Err(DemoParserError::MalformedMessage),
         };
         self.net_tick = message.tick();
+        self.server_ticks_ahead = Some(message.tick() as i32 - self.tick);
         Ok(())
     }
 
@@ -466,7 +482,123 @@ impl<'a> SecondPassParser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::button_state_masks;
+    use super::*;
+    use crate::first_pass::parser_settings::ParserInputs;
+    use crate::second_pass::entities::EntityType;
+    use csgoproto::{CBaseUserCmdPb, CMsgServerUserCmd, CSubtickMoveStep};
+    use std::sync::Arc;
+
+    const PAWN: usize = 5;
+
+    fn write_bits(value: u32, count: usize, out: &mut Vec<bool>) {
+        out.extend((0..count).map(|bit| value >> bit & 1 == 1));
+    }
+
+    /// A packet holding these messages, each with its type below 256.
+    fn packet(messages: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut bits = vec![];
+        for (kind, bytes) in messages {
+            write_bits(kind & 0b1111 | 0b100000, 6, &mut bits);
+            write_bits(kind >> 4, 8, &mut bits);
+            let mut size = vec![];
+            prost::encoding::encode_varint(bytes.len() as u64, &mut size);
+            for byte in size.iter().chain(bytes) {
+                write_bits((*byte).into(), 8, &mut bits);
+            }
+        }
+        let data: Vec<u8> = bits.chunks(8).map(|byte| byte.iter().rev().fold(0, |all, bit| all << 1 | u8::from(*bit))).collect();
+        CDemoPacket {
+            data: Some(data.into()),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn net_tick(tick: u32) -> (u32, Vec<u8>) {
+        let message = CnetMsgTick {
+            tick: Some(tick),
+            ..Default::default()
+        };
+        (4, message.encode_to_vec())
+    }
+
+    /// One player's command that ran on this server tick, with one press for each button.
+    fn command(server_tick: i32, buttons: &[u64]) -> (u32, Vec<u8>) {
+        let press = |button: &u64| CSubtickMoveStep {
+            button: Some(*button),
+            pressed: Some(true),
+            ..Default::default()
+        };
+        let command = CsgoUserCmdPb {
+            base: Some(CBaseUserCmdPb {
+                pawn_entity_handle: Some(PAWN as u32),
+                subtick_moves: buttons.iter().map(press).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let message = CsvcMsgUserCommands {
+            commands: vec![CMsgServerUserCmd {
+                data: Some(command.encode_to_vec().into()),
+                player_slot: Some(0),
+                server_tick_executed: Some(server_tick),
+                ..Default::default()
+            }],
+        };
+        (76, message.encode_to_vec())
+    }
+
+    #[test]
+    fn subtick_moves_come_once_and_with_the_tick_they_ran_on() {
+        let huffman = vec![];
+        let settings = ParserInputs {
+            real_name_to_og_name: Default::default(),
+            wanted_players: vec![],
+            wanted_player_props: vec!["usercmd_subtick_moves".to_string()],
+            wanted_other_props: vec![],
+            wanted_prop_states: Default::default(),
+            wanted_ticks: vec![],
+            wanted_events: vec![],
+            parse_ents: true,
+            parse_projectiles: false,
+            parse_grenades: false,
+            parse_weapons: false,
+            vector_props_as_lists: false,
+            only_header: false,
+            only_convars: false,
+            huffman_lookup_table: &huffman,
+            order_by_steamid: false,
+            list_props: false,
+            fallback_bytes: None,
+        };
+        let mut first_pass = FirstPassParser::new(&settings);
+        first_pass.cls_by_id = Some(Arc::new(vec![]));
+        let mut parser = SecondPassParser::new(first_pass.create_first_pass_output().unwrap(), 0, false, None).unwrap();
+        parser.entities[PAWN] = Some(Entity {
+            cls_id: 0,
+            entity_id: PAWN as i32,
+            props: Default::default(),
+            entity_type: EntityType::Normal,
+        });
+        let mut moves_at = |tick: i32, messages: &[(u32, Vec<u8>)]| -> Vec<(i32, u64)> {
+            parser.tick = tick;
+            parser.parse_packet(&packet(messages), &mut vec![]).unwrap();
+            match parser.entities[PAWN].as_ref().unwrap().props.get(&USERCMD_SUBTICK_MOVES_BASEID) {
+                Some(Variant::UserCmdSubtickMoves(moves)) => moves.iter().map(|one| (one.tick, one.button)).collect(),
+                _ => vec![],
+            }
+        };
+
+        // The server's tick count is 100 ahead of the demo's.
+        assert_eq!(moves_at(10, &[net_tick(110)]), []);
+        assert_eq!(moves_at(11, &[command(111, &[1, 2]), net_tick(111)]), [(11, 1), (11, 2)]);
+        // No command came, so nothing was pressed.
+        assert_eq!(moves_at(12, &[net_tick(112)]), []);
+        // The demo lacks ticks 13 and 14. Their commands are in the next packet, one of them with no moves.
+        let after_a_gap = [command(113, &[4]), command(114, &[]), command(115, &[8]), net_tick(115)];
+        assert_eq!(moves_at(15, &after_a_gap), [(13, 4), (15, 8)]);
+        assert_eq!(moves_at(16, &[command(116, &[]), net_tick(116)]), []);
+    }
 
     #[test]
     fn reconstructs_all_button_state_sequences() {
