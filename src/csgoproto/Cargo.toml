@@ -3,6 +3,8 @@ name = "csgoproto"
 version = "0.1.5"
 authors = ["Laiho"]
 edition = "2021"
+# Kastevo: the generated files are committed. The build script downloads newer ones, so a pinned commit would not pin the code.
+build = false
 
 [lib]
 crate-type = ["lib"]

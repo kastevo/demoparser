@@ -2,6 +2,8 @@
 name = "parser"
 version = "0.1.1"
 edition = "2021"
+# Kastevo: the generated files are committed. The build script downloads newer ones, so a pinned commit would not pin the code.
+build = false
 
 [dependencies]
 prost = "0.13.3"
