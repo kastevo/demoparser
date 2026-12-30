@@ -168,41 +168,14 @@ impl<'a> Parser<'a> {
     }
     fn add_item_purchase_sell_column(events: &mut Vec<GameEvent>) {
         // Checks each item_purchase event for if the item was eventually sold
-
-        let purchases = events.iter().filter(|x| x.name == "item_purchase").collect_vec();
-        let sells = events.iter().filter(|x| x.name == "item_sold").collect_vec();
-
-        let purchases = purchases.iter().filter_map(|event| SellBackHelper::from_event(event)).collect_vec();
-        let sells = sells.iter().filter_map(|event| SellBackHelper::from_event(event)).collect_vec();
-
-        let mut was_sold = vec![];
-        for purchase in &purchases {
-            let wanted_sells = sells
-                .iter()
-                .filter(|sell| sell.tick > purchase.tick && sell.steamid == purchase.steamid && sell.inventory_slot == purchase.inventory_slot);
-            let wanted_buys = purchases
-                .iter()
-                .filter(|buy| buy.tick > purchase.tick && buy.steamid == purchase.steamid && buy.inventory_slot == purchase.inventory_slot);
-            let min_tick_sells = wanted_sells.min_by_key(|x| x.tick);
-            let min_tick_buys = wanted_buys.min_by_key(|x| x.tick);
-            if let (Some(sell_tick), Some(buy_tick)) = (min_tick_sells, min_tick_buys) {
-                if sell_tick.tick < buy_tick.tick {
-                    was_sold.push(true);
-                } else {
-                    was_sold.push(false);
-                }
-            } else {
-                was_sold.push(false);
-            }
-        }
-        let mut idx = 0;
+        let named = |name: &str| events.iter().filter(|x| x.name == name).map(SellBackHelper::from_event).collect_vec();
+        let mut was_sold = was_sold(&named("item_purchase"), &named("item_sold")).into_iter();
         for event in events {
             if event.name == "item_purchase" {
                 event.fields.push(EventField {
                     name: "was_sold".to_string(),
-                    data: Some(Variant::Bool(was_sold[idx])),
+                    data: was_sold.next().map(Variant::Bool),
                 });
-                idx += 1;
             }
         }
     }
@@ -406,26 +379,42 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// For each purchase, whether it was sold back. A sale is of the last thing of its kind that the player
+/// had bought by then and not sold yet: two of the same kind are worth the same.
+fn was_sold(purchases: &[Option<SellBackHelper>], sales: &[Option<SellBackHelper>]) -> Vec<bool> {
+    let mut sold = vec![false; purchases.len()];
+    for sale in sales.iter().flatten().sorted_by_key(|sale| sale.tick) {
+        let candidates = purchases.iter().enumerate().filter_map(|(at, purchase)| Some((at, purchase.as_ref()?)));
+        let last = candidates
+            .filter(|(at, purchase)| {
+                !sold[*at]
+                    && purchase.tick < sale.tick
+                    && (purchase.steamid, purchase.def_idx, purchase.cost) == (sale.steamid, sale.def_idx, sale.cost)
+            })
+            .max_by_key(|(_, purchase)| purchase.tick);
+        if let Some((at, _)) = last {
+            sold[at] = true;
+        }
+    }
+    sold
+}
+
 #[derive(Debug)]
 pub struct SellBackHelper {
     pub tick: i32,
     pub steamid: u64,
-    pub inventory_slot: u32,
+    pub def_idx: u32,
+    pub cost: i32,
 }
 impl SellBackHelper {
     pub fn from_event(event: &GameEvent) -> Option<Self> {
-        if let Some(Variant::I32(tick)) = SellBackHelper::extract_field("tick", &event.fields) {
-            if let Some(Variant::U64(steamid)) = SellBackHelper::extract_field("steamid", &event.fields) {
-                if let Some(Variant::U32(slot)) = SellBackHelper::extract_field("inventory_slot", &event.fields) {
-                    return Some(SellBackHelper {
-                        tick: tick,
-                        steamid: steamid,
-                        inventory_slot: slot,
-                    });
-                }
+        let field = |name: &str| SellBackHelper::extract_field(name, &event.fields);
+        match (field("tick"), field("steamid"), field("defindex"), field("cost")) {
+            (Some(Variant::I32(tick)), Some(Variant::U64(steamid)), Some(Variant::U32(def_idx)), Some(Variant::I32(cost))) => {
+                Some(SellBackHelper { tick, steamid, def_idx, cost })
             }
+            _ => None,
         }
-        None
     }
     fn extract_field(name: &str, fields: &[EventField]) -> Option<Variant> {
         for field in fields {
@@ -434,6 +423,25 @@ impl SellBackHelper {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod was_sold_tests {
+    use super::*;
+
+    #[test]
+    fn a_sale_is_of_the_last_one_bought() {
+        let of = |tick, steamid, def_idx, cost| Some(SellBackHelper { tick, steamid, def_idx, cost });
+        // Player 1 buys two flashes and a smoke, and player 2 a flash.
+        let purchases = [of(10, 1, 43, 200), of(20, 1, 43, 200), of(30, 1, 45, 300), of(15, 2, 43, 200)];
+        assert_eq!(was_sold(&purchases, &[]), [false; 4]);
+        assert_eq!(was_sold(&purchases, &[of(40, 1, 43, 200)]), [false, true, false, false]);
+        // Out of order, as when a demo is read in several parts.
+        let both = [of(50, 1, 43, 200), of(40, 1, 43, 200)];
+        assert_eq!(was_sold(&purchases, &both), [true, true, false, false]);
+        // Bought again after the sale.
+        assert_eq!(was_sold(&purchases, &[of(15, 1, 43, 200)]), [true, false, false, false]);
     }
 }
 

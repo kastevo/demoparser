@@ -17577,6 +17577,10 @@ mod tests {
                             data: Some(String("Kevlar & Helmet".to_string())),
                         },
                         EventField {
+                            name: "defindex".to_string(),
+                            data: Some(U32(51)),
+                        },
+                        EventField {
                             name: "name".to_string(),
                             data: Some(String("123".to_string())),
                         },
@@ -17633,6 +17637,10 @@ mod tests {
                         EventField {
                             name: "item_name".to_string(),
                             data: Some(String("AK-47".to_string())),
+                        },
+                        EventField {
+                            name: "defindex".to_string(),
+                            data: Some(U32(7)),
                         },
                         EventField {
                             name: "name".to_string(),

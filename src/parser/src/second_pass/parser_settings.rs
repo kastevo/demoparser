@@ -11,6 +11,7 @@ use crate::second_pass::decoder::QfMapper;
 use crate::second_pass::entities::Entity;
 use crate::second_pass::entities::PlayerMetaData;
 use crate::second_pass::game_events::GameEvent;
+use crate::second_pass::game_events::SellbackEntry;
 use crate::second_pass::other_netmessages::Class;
 use crate::second_pass::parser::SecondPassOutput;
 use crate::second_pass::path_ops::FieldPath;
@@ -125,6 +126,8 @@ pub struct SecondPassParser<'a> {
     pub last_tick: i32,
     pub parse_usercmd: bool,
     pub usercmd_baselines: AHashMap<i32, CsgoUserCmdPb>,
+    /// What each player could sell back after the last packet, by the entity of their pawn.
+    pub sellback_lists: AHashMap<i32, Vec<SellbackEntry>>,
     /// The entities that got subtick moves from the last packet.
     pub usercmd_entities: Vec<i32>,
     /// How far the server's tick count is ahead of the demo's. The same all through a demo.
@@ -232,6 +235,7 @@ impl<'a> SecondPassParser<'a> {
             parse_usercmd: contains_usercmd_prop(&first_pass_output.settings.wanted_player_props),
             usercmd_baselines: AHashMap::default(),
             usercmd_entities: vec![],
+            sellback_lists: AHashMap::default(),
             server_ticks_ahead: None,
             last_tick: 0,
             start_end_offset: start_end_offset,
@@ -351,6 +355,8 @@ pub struct SpecialIDs {
     pub sellback_entry_h_item: Option<u32>,
 
     pub weapon_purchase_count: Option<u32>,
+    pub balance: Option<u32>,
+    pub cash_spent_this_round: Option<u32>,
     pub in_buy_zone: Option<u32>,
     pub custom_name: Option<u32>,
 
@@ -406,6 +412,8 @@ impl SpecialIDs {
             self.sellback_entry_prev_helmet,
             self.sellback_entry_h_item,
             self.weapon_purchase_count,
+            self.balance,
+            self.cash_spent_this_round,
             self.in_buy_zone,
             self.custom_name,
             self.is_airborn,
@@ -464,6 +472,8 @@ impl SpecialIDs {
             sellback_entry_prev_armor: None,
             sellback_entry_prev_helmet: None,
             weapon_purchase_count: None,
+            balance: None,
+            cash_spent_this_round: None,
             in_buy_zone: None,
             custom_name: None,
             is_airborn: None,

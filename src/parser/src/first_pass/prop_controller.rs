@@ -47,6 +47,8 @@ pub const ITEM_PURCHASE_DEF_IDX: u32 = 300000000;
 pub const ITEM_PURCHASE_COST: u32 = 400000000;
 pub const ITEM_PURCHASE_HANDLE: u32 = 500000000;
 pub const ITEM_PURCHASE_NEW_DEF_IDX: u32 = 600000000;
+/// How many entries a player's sell-back list has. Its entries are the ITEM_PURCHASE_* ids of the same index.
+pub const SELLBACK_COUNT: u32 = 700000000;
 pub const FLATTENED_VEC_MAX_LEN: u32 = 100000;
 
 pub const GLOVE_PAINT_ID: u32 = 20000000;
@@ -558,6 +560,8 @@ impl PropController {
                 "CCSPlayerController.m_iszPlayerName" => self.special_ids.player_name = Some(id),
                 "CCSPlayerController.m_steamID" => self.special_ids.steamid = Some(id),
                 "CCSPlayerController.m_hPlayerPawn" => self.special_ids.player_pawn = Some(id),
+                "CCSPlayerController.CCSPlayerController_InGameMoneyServices.m_iAccount" => self.special_ids.balance = Some(id),
+                "CCSPlayerController.CCSPlayerController_InGameMoneyServices.m_iCashSpentThisRound" => self.special_ids.cash_spent_this_round = Some(id),
                 "CCSPlayerController.m_iPawnLifetimeStart" => self.special_ids.pawn_lifetime_start = Some(id),
                 "CCSPlayerPawn.CBodyComponentBaseAnimGraph.m_cellX" => self.special_ids.cell_x_player = Some(id),
                 "CCSPlayerPawn.CCSPlayer_MovementServices.m_nButtonDownMaskPrev" => self.special_ids.buttons = Some(id),
@@ -608,6 +612,11 @@ impl PropController {
                 }
                 Field::Vector(x) => {
                     let is_bytes = x.element_base == "uint8";
+                    if name == "CCSPlayerPawn.CCSPlayer_BuyServices" {
+                        if let Field::Serializer(s) = x.field_enum.as_ref() {
+                            x.count_id = (s.serializer.name == "SellbackPurchaseEntry_t").then_some(SELLBACK_COUNT);
+                        }
+                    }
                     if let Ok(inner) = f.get_inner_mut(0) {
                         match inner {
                             Field::Serializer(s) => {

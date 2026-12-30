@@ -3,9 +3,7 @@ use crate::first_pass::prop_controller::PLAYER_ENTITY_HANDLE_MISSING;
 use crate::first_pass::prop_controller::PropController;
 use crate::first_pass::prop_controller::PropInfo;
 use crate::first_pass::prop_controller::ITEM_PURCHASE_COST;
-use crate::first_pass::prop_controller::ITEM_PURCHASE_COUNT;
 use crate::first_pass::prop_controller::ITEM_PURCHASE_DEF_IDX;
-use crate::first_pass::prop_controller::ITEM_PURCHASE_NEW_DEF_IDX;
 use crate::first_pass::prop_controller::SPECTATOR_TEAM_NUM;
 use crate::first_pass::prop_controller::WEAPON_FLOAT;
 use crate::first_pass::prop_controller::WEAPON_PAINT_SEED;
@@ -38,6 +36,7 @@ use serde::Serialize;
 use crate::second_pass::entities::EntityType;
 use crate::first_pass::prop_controller::FLATTENED_VEC_MAX_LEN;
 use crate::first_pass::prop_controller::ITEM_PURCHASE_HANDLE;
+use crate::first_pass::prop_controller::SELLBACK_COUNT;
 
 
 static INTERNALEVENTFIELDS: &'static [&str] = &[
@@ -59,17 +58,28 @@ pub struct RoundEnd {
 pub struct RoundWinReason {
     pub reason: i32,
 }
+/// Something was written in the list of what a player can sell back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SellbackList {
+    pub entid: i32,
+    /// From a fullpacket: the state, and nothing that happened.
+    pub is_state: bool,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoneyChange {
+    pub controller: i32,
+    /// How much it went up. Below 0 when it went down.
+    pub by: i32,
+}
 #[derive(Debug, Clone)]
 pub enum GameEventInfo {
     RoundEnd(RoundEnd),
     RoundWinReason(RoundWinReason),
     FreezePeriodStart(bool),
     MatchEnd(),
-    WeaponCreateHitem((Variant, i32, u32)),
-    WeaponCreateNCost((Variant, i32, u32)),
-    WeaponCreateDefIdx((Variant, i32, u32)),
-    WeaponPurchaseCount((Variant, i32, u32)),
-    WeaponCreateDefIdxNew((Variant, i32, u32)),
+    SellbackList(SellbackList),
+    Balance(MoneyChange),
+    CashSpent(MoneyChange),
     PlayerConnect(i32)
 }
 
@@ -570,12 +580,6 @@ impl<'a> SecondPassParser<'a> {
             _ => false,
         })
     }
-    fn contains_weapon_create(events: &[GameEventInfo]) -> bool {
-        events.iter().any(|s| match s {
-            &GameEventInfo::WeaponCreateDefIdx(_) => true,
-            _ => false,
-        })
-    }
     pub fn emit_events(&mut self, events: Vec<GameEventInfo>) -> Result<(), DemoParserError> {
         self.handle_player_connect(&events)?;
         if SecondPassParser::contains_round_end_event(&events) {
@@ -588,10 +592,7 @@ impl<'a> SecondPassParser<'a> {
         if SecondPassParser::contains_match_end(&events) {
             self.create_custom_event_match_end(&events)?;
         }
-        if SecondPassParser::contains_weapon_create(&events) {
-            self.create_custom_event_weapon_purchase(&events);
-        }
-        self.create_custom_event_weapon_sold(&events);
+        self.create_custom_events_from_sellback_lists(&events);
         Ok(())
     }
     fn handle_player_connect(&mut self, events: &[GameEventInfo]) -> Result<(), DemoParserError>{
@@ -667,229 +668,177 @@ impl<'a> SecondPassParser<'a> {
     }
 
 
-    fn create_custom_event_weapon_sold(&mut self, events: &[GameEventInfo]) {
-        // This event is always emitted and is always removed in the end.
-        events.iter().for_each(|x| match x {
-            GameEventInfo::WeaponPurchaseCount((Variant::U32(0), entid, prop_id)) => {
-                if let Ok(player) = self.find_player_metadata(*entid) {
-                    let mut fields = vec![];
-                    fields.push(EventField {
-                        data: self.create_name(player).ok(),
-                        name: "name".to_string(),
-                    });
-                    fields.push(EventField {
-                        data: Some(Variant::U64(player.steamid.unwrap_or(0))),
-                        name: "steamid".to_string(),
-                    });
-                    fields.push(EventField {
-                        data: Some(Variant::I32(self.tick)),
-                        name: "tick".to_string(),
-                    });
-                    let inventory_slot = prop_id - ITEM_PURCHASE_COUNT;
-                    let def_idx = self.get_prop_from_ent(&(&ITEM_PURCHASE_NEW_DEF_IDX + inventory_slot), entid).ok();
-
-                    let name = match def_idx {
-                        Some(Variant::U32(id)) => {
-                            if let Some(name) = WEAPINDICIES.get(&id) {
-                                Some(Variant::String(name.to_string()))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    fields.push(EventField {
-                        data: name,
-                        name: "weapon_name".to_string(),
-                    });
-
-                    fields.push(EventField {
-                        data: self.get_prop_from_ent(&(&ITEM_PURCHASE_COST + inventory_slot), entid).ok(),
-                        name: "cost".to_string(),
-                    });
-                    fields.push(EventField {
-                        data: Some(Variant::U32(inventory_slot)),
-                        name: "inventory_slot".to_string(),
-                    });
-                    fields.extend(self.find_extra_props_events(*entid, "user"));
-                    fields.extend(self.find_non_player_props());
-                    let ge = GameEvent {
-                        name: "item_sold".to_string(),
-                        fields,
-                        tick: self.tick,
-                    };
-                    self.game_events.push(ge);
-                    self.game_events_counter.insert("item_sold".to_string());
-                }
+    /// Makes `item_purchase`, and the `item_sold` that later sets its `was_sold`.
+    ///
+    /// The list gets longer only when something is bought. It gets shorter when an item is used,
+    /// dropped or sold back. The entries behind that one then move up and are written again, so a
+    /// write alone says nothing: what counts is how the whole list differs from before the packet.
+    fn create_custom_events_from_sellback_lists(&mut self, events: &[GameEventInfo]) {
+        let mut done: Vec<i32> = vec![];
+        for event in events {
+            let GameEventInfo::SellbackList(list) = event else { continue };
+            if done.contains(&list.entid) {
+                continue;
             }
-            _ => {}
-        });
-    }
-    fn combine_purchase_events(events: &[GameEventInfo]) -> Vec<PurchaseEvent> {
-        // Vec<Gameventinfo> --> Vec<(def_idx, weapon_cost)>
-        // Filter purchase events
-        let filtered_events = events
-            .iter()
-            .filter(|x| match x {
-                GameEventInfo::WeaponCreateDefIdx(_) => true,
-                GameEventInfo::WeaponCreateNCost(_) => true,
-                GameEventInfo::WeaponCreateHitem(_) => true,
-                _ => false,
-            })
-            .collect_vec();
-        let mut purchases = vec![];
-        let mut ptr = 0;
-        while ptr < filtered_events.len() {
-            let entry_1 = filtered_events.get(ptr);
-            let entry_2 = filtered_events.get(ptr + 1);
-            let entry_3 = filtered_events.get(ptr + 2);
-
-            match (entry_1, entry_2, entry_3) {
-                (
-                    Some(GameEventInfo::WeaponCreateDefIdx((Variant::U32(def), entid, prop_id))),
-                    Some(GameEventInfo::WeaponCreateNCost((Variant::I32(cost), _, _))),
-                    Some(GameEventInfo::WeaponCreateHitem((Variant::U64(handle), _, _))),
-                ) => {
-                    match WEAPINDICIES.get(&(*def as u32)) {
-                        Some(name) => {
-                            purchases.push(PurchaseEvent {
-                                cost: *cost,
-                                name: Some(name.to_string()),
-                                entid: *entid,
-                                weapon_entid: entity_handle_index(*handle as u32),
-                                inventory_slot: (prop_id - ITEM_PURCHASE_DEF_IDX),
-                            });
-                        }
-                        None => {
-                            purchases.push(PurchaseEvent {
-                                cost: *cost,
-                                name: None,
-                                entid: *entid,
-                                weapon_entid: entity_handle_index(*handle as u32),
-                                inventory_slot: (prop_id - ITEM_PURCHASE_DEF_IDX),
-                            });
-                        }
-                    }
-                    ptr += 3;
-                }
-                (
-                    Some(GameEventInfo::WeaponCreateDefIdx((Variant::U32(def), entid, prop_id))),
-                    Some(GameEventInfo::WeaponCreateNCost((Variant::I32(cost), _, _))),
-                    _,
-                ) => {
-                    match WEAPINDICIES.get(&(*def as u32)) {
-                        Some(name) => {
-                            purchases.push(PurchaseEvent {
-                                cost: *cost,
-                                name: Some(name.to_string()),
-                                entid: *entid,
-                                weapon_entid: ENTITYIDNONE,
-                                inventory_slot: (prop_id - ITEM_PURCHASE_DEF_IDX),
-                            });
-                        }
-                        None => {
-                            purchases.push(PurchaseEvent {
-                                cost: *cost,
-                                name: None,
-                                entid: *entid,
-                                weapon_entid: ENTITYIDNONE,
-                                inventory_slot: (prop_id - ITEM_PURCHASE_DEF_IDX),
-                            });
-                        }
-                    }
-                    ptr += 2;
-                }
-                _ => ptr += 1,
+            done.push(list.entid);
+            let now = self.sellback_list(list.entid);
+            let before = self.sellback_lists.insert(list.entid, now.clone()).unwrap_or_default();
+            if list.is_state {
+                continue;
+            }
+            let (gone, new_from) = compare_sellback_lists(&before, &now);
+            let controller = self.players.get(&list.entid).and_then(|player| player.controller_entid);
+            let change = |wanted: fn(&GameEventInfo) -> Option<&MoneyChange>| -> i32 {
+                let changes = events.iter().filter_map(wanted).filter(|change| Some(change.controller) == controller);
+                changes.map(|change| change.by).sum()
+            };
+            let balance = change(|event| match event {
+                GameEventInfo::Balance(change) => Some(change),
+                _ => None,
+            });
+            let spent = change(|event| match event {
+                GameEventInfo::CashSpent(change) => Some(change),
+                _ => None,
+            });
+            for entry in sold_back(&gone, balance, spent) {
+                self.create_custom_event_weapon_sold(list.entid, &entry);
+            }
+            for (slot, entry) in now.iter().enumerate().skip(new_from) {
+                self.create_custom_event_weapon_purchase(list.entid, slot as u32, entry);
             }
         }
-        purchases
     }
-    fn create_custom_event_weapon_purchase(&mut self, events: &[GameEventInfo]) {
+    fn sellback_list(&self, entid: i32) -> Vec<SellbackEntry> {
+        let count = match self.get_prop_from_ent(&SELLBACK_COUNT, &entid) {
+            Ok(Variant::U32(count)) => count.min(MAX_SELLBACK_ENTRIES),
+            _ => 0,
+        };
+        let entry = |slot: u32| {
+            let Ok(Variant::U32(def_idx)) = self.get_prop_from_ent(&(ITEM_PURCHASE_DEF_IDX + slot), &entid) else {
+                return None;
+            };
+            let Ok(Variant::I32(cost)) = self.get_prop_from_ent(&(ITEM_PURCHASE_COST + slot), &entid) else {
+                return None;
+            };
+            let handle = match self.get_prop_from_ent(&(ITEM_PURCHASE_HANDLE + slot), &entid) {
+                Ok(Variant::U64(handle)) => Some(handle),
+                _ => None,
+            };
+            Some(SellbackEntry { def_idx, cost, handle })
+        };
+        (0..count).map_while(entry).collect()
+    }
+    fn create_custom_event_weapon_sold(&mut self, entid: i32, entry: &SellbackEntry) {
+        // This event is always emitted and is always removed in the end.
+        let Ok(player) = self.find_player_metadata(entid) else { return };
+        let mut fields = vec![];
+        fields.push(EventField {
+            data: self.create_name(player).ok(),
+            name: "name".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::U64(player.steamid.unwrap_or(0))),
+            name: "steamid".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::I32(self.tick)),
+            name: "tick".to_string(),
+        });
+        fields.push(EventField {
+            data: WEAPINDICIES.get(&entry.def_idx).map(|name| Variant::String(name.to_string())),
+            name: "weapon_name".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::U32(entry.def_idx)),
+            name: "defindex".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::I32(entry.cost)),
+            name: "cost".to_string(),
+        });
+        fields.extend(self.find_extra_props_events(entid, "user"));
+        fields.extend(self.find_non_player_props());
+        let ge = GameEvent {
+            name: "item_sold".to_string(),
+            fields,
+            tick: self.tick,
+        };
+        self.game_events.push(ge);
+        self.game_events_counter.insert("item_sold".to_string());
+    }
+    fn create_custom_event_weapon_purchase(&mut self, entid: i32, inventory_slot: u32, entry: &SellbackEntry) {
         self.game_events_counter.insert("item_purchase".to_string());
         if !self.wanted_events.contains(&"item_purchase".to_string()) && self.wanted_events.first() != Some(&"all".to_string()) {
             return;
         }
-        let purchases = SecondPassParser::combine_purchase_events(events);
-
-        for purchase in purchases {
-            let mut fields = vec![];
-            //if let Some(buy_zone_id) = self.prop_controller.special_ids.in_buy_zone {
-                // if let Ok(Variant::Bool(true)) = self.get_prop_from_ent(&buy_zone_id, &purchase.entid) {
-                    if let Ok(player) = self.find_player_metadata(purchase.entid) {
-                        match purchase.name {
-                            Some(name) => {
-                                fields.push(EventField {
-                                    data: Some(Variant::String(name)),
-                                    name: "item_name".to_string(),
-                                });
-                            }
-                            None => {
-                                fields.push(EventField {
-                                    data: None,
-                                    name: "item_name".to_string(),
-                                });
-                            }
-                        }
-                        fields.push(EventField {
-                            data: self.create_name(player).ok(),
-                            name: "name".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: Some(Variant::U64(player.steamid.unwrap_or(0))),
-                            name: "steamid".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: Some(Variant::U32(purchase.inventory_slot)),
-                            name: "inventory_slot".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: Some(Variant::I32(purchase.cost)),
-                            name: "cost".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: Some(Variant::I32(self.tick)),
-                            name: "tick".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: self.get_prop_from_ent(&WEAPON_FLOAT, &purchase.weapon_entid).ok(),
-                            name: "float".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: self.find_weapon_skin(&purchase.weapon_entid).ok(),
-                            name: "skin".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: self.find_weapon_skin_id(&purchase.weapon_entid).ok(),
-                            name: "skin_id".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: self.get_prop_from_ent(&WEAPON_PAINT_SEED, &purchase.weapon_entid).ok(),
-                            name: "paint_seed".to_string(),
-                        });
-                        fields.push(EventField {
-                            data: self.find_stickers(&purchase.weapon_entid).ok(),
-                            name: "stickers".to_string(),
-                        });
-                        let custom_name = if let Some(custom_name_id) = self.prop_controller.special_ids.custom_name {
-                            self.get_prop_from_ent(&custom_name_id, &purchase.weapon_entid).ok()
-                        } else {
-                            None
-                        };
-                        fields.push(EventField {
-                            data: custom_name,
-                            name: "custom_name".to_string(),
-                        });
-                        fields.extend(self.find_extra_props_events(purchase.entid, "user"));
-                        fields.extend(self.find_non_player_props());
-                        let ge = GameEvent {
-                            name: "item_purchase".to_string(),
-                            fields,
-                            tick: self.tick,
-                        };
-                        self.game_events.push(ge);
-                        self.game_events_counter.insert("item_purchase".to_string());
-                    }
-        }
+        let Ok(player) = self.find_player_metadata(entid) else { return };
+        let weapon_entid = entry.handle.map_or(ENTITYIDNONE, |handle| entity_handle_index(handle as u32));
+        let mut fields = vec![];
+        fields.push(EventField {
+            data: WEAPINDICIES.get(&entry.def_idx).map(|name| Variant::String(name.to_string())),
+            name: "item_name".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::U32(entry.def_idx)),
+            name: "defindex".to_string(),
+        });
+        fields.push(EventField {
+            data: self.create_name(player).ok(),
+            name: "name".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::U64(player.steamid.unwrap_or(0))),
+            name: "steamid".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::U32(inventory_slot)),
+            name: "inventory_slot".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::I32(entry.cost)),
+            name: "cost".to_string(),
+        });
+        fields.push(EventField {
+            data: Some(Variant::I32(self.tick)),
+            name: "tick".to_string(),
+        });
+        fields.push(EventField {
+            data: self.get_prop_from_ent(&WEAPON_FLOAT, &weapon_entid).ok(),
+            name: "float".to_string(),
+        });
+        fields.push(EventField {
+            data: self.find_weapon_skin(&weapon_entid).ok(),
+            name: "skin".to_string(),
+        });
+        fields.push(EventField {
+            data: self.find_weapon_skin_id(&weapon_entid).ok(),
+            name: "skin_id".to_string(),
+        });
+        fields.push(EventField {
+            data: self.get_prop_from_ent(&WEAPON_PAINT_SEED, &weapon_entid).ok(),
+            name: "paint_seed".to_string(),
+        });
+        fields.push(EventField {
+            data: self.find_stickers(&weapon_entid).ok(),
+            name: "stickers".to_string(),
+        });
+        let custom_name = if let Some(custom_name_id) = self.prop_controller.special_ids.custom_name {
+            self.get_prop_from_ent(&custom_name_id, &weapon_entid).ok()
+        } else {
+            None
+        };
+        fields.push(EventField {
+            data: custom_name,
+            name: "custom_name".to_string(),
+        });
+        fields.extend(self.find_extra_props_events(entid, "user"));
+        fields.extend(self.find_non_player_props());
+        let ge = GameEvent {
+            name: "item_purchase".to_string(),
+            fields,
+            tick: self.tick,
+        };
+        self.game_events.push(ge);
     }
     fn extract_win_reason(&self, events: &[GameEventInfo]) -> Option<Variant> {
         for event in events {
@@ -1492,6 +1441,13 @@ impl<'a> SecondPassParser<'a> {
                     }
                 }
             }
+            let in_sellback_list = |base: u32| (base..base + FLATTENED_VEC_MAX_LEN).contains(&fi.prop_id);
+            if fi.prop_id == SELLBACK_COUNT || [ITEM_PURCHASE_DEF_IDX, ITEM_PURCHASE_COST, ITEM_PURCHASE_HANDLE].into_iter().any(in_sellback_list) {
+                events.push(GameEventInfo::SellbackList(SellbackList {
+                    entid: entity.entity_id,
+                    is_state: is_fullpacket,
+                }));
+            }
             if is_fullpacket{
                 return;
             }
@@ -1524,20 +1480,21 @@ impl<'a> SecondPassParser<'a> {
                     events.push(GameEventInfo::MatchEnd());
                 }
             }
-            if fi.prop_id >= ITEM_PURCHASE_COST && fi.prop_id < ITEM_PURCHASE_COST + FLATTENED_VEC_MAX_LEN {
-                events.push(GameEventInfo::WeaponCreateNCost((result.clone(), entity.entity_id, fi.prop_id)));
+            let money = |new: &Variant| match (entity.props.get(&fi.prop_id), new) {
+                (Some(Variant::I32(old)), Variant::I32(new)) => MoneyChange {
+                    controller: entity.entity_id,
+                    by: new.wrapping_sub(*old),
+                },
+                _ => MoneyChange {
+                    controller: entity.entity_id,
+                    by: 0,
+                },
+            };
+            if special_ids.balance == Some(fi.prop_id) {
+                events.push(GameEventInfo::Balance(money(result)));
             }
-            if fi.prop_id >= ITEM_PURCHASE_HANDLE && fi.prop_id < ITEM_PURCHASE_HANDLE + FLATTENED_VEC_MAX_LEN {
-                events.push(GameEventInfo::WeaponCreateHitem((result.clone(), entity.entity_id, fi.prop_id)));
-            }
-            if fi.prop_id >= ITEM_PURCHASE_COUNT && fi.prop_id < ITEM_PURCHASE_COUNT + FLATTENED_VEC_MAX_LEN {
-                events.push(GameEventInfo::WeaponPurchaseCount((result.clone(), entity.entity_id, fi.prop_id)));
-            }
-            if fi.prop_id >= ITEM_PURCHASE_DEF_IDX && fi.prop_id < ITEM_PURCHASE_DEF_IDX + FLATTENED_VEC_MAX_LEN {
-                events.push(GameEventInfo::WeaponCreateDefIdx((result.clone(), entity.entity_id, fi.prop_id)));
-            }
-            if fi.prop_id >= ITEM_PURCHASE_NEW_DEF_IDX && fi.prop_id < ITEM_PURCHASE_NEW_DEF_IDX + FLATTENED_VEC_MAX_LEN {
-                events.push(GameEventInfo::WeaponCreateDefIdxNew((result.clone(), entity.entity_id, fi.prop_id)));
+            if special_ids.cash_spent_this_round == Some(fi.prop_id) {
+                events.push(GameEventInfo::CashSpent(money(result)));
             }
         }
     }
@@ -1632,13 +1589,46 @@ fn parse_key(key: &KeyT) -> Option<Variant> {
         }
     }
 }
+/// More than anyone can own. A corrupt demo can name any count.
+const MAX_SELLBACK_ENTRIES: u32 = 1024;
+
+/// One thing that a player bought and can still sell back.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PurchaseEvent {
-    pub entid: i32,
+pub struct SellbackEntry {
+    pub def_idx: u32,
     pub cost: i32,
-    pub name: Option<String>,
-    pub weapon_entid: i32,
-    pub inventory_slot: u32,
+    /// The weapon itself. Grenades, armour and kits have none.
+    pub handle: Option<u64>,
+}
+
+/// The entries that are gone from the list, and where the new ones start. Entries keep their order,
+/// and a new one is put at the end.
+fn compare_sellback_lists(before: &[SellbackEntry], now: &[SellbackEntry]) -> (Vec<SellbackEntry>, usize) {
+    let mut gone = vec![];
+    let mut rest = before;
+    for (at, entry) in now.iter().enumerate() {
+        let Some(place) = rest.iter().position(|old| old == entry) else {
+            gone.extend_from_slice(rest);
+            return (gone, at);
+        };
+        gone.extend_from_slice(&rest[..place]);
+        rest = &rest[place + 1..];
+    }
+    gone.extend_from_slice(rest);
+    (gone, now.len())
+}
+
+/// Which of the entries that are gone were sold back: the game takes the price off what the player has
+/// spent, and gives it back. When a match restarts, only the first of the two happens.
+fn sold_back(gone: &[SellbackEntry], balance: i32, spent: i32) -> Vec<SellbackEntry> {
+    if spent >= 0 || balance != spent.wrapping_neg() {
+        return vec![];
+    }
+    if gone.iter().map(|entry| i64::from(entry.cost)).sum::<i64>() == i64::from(balance) {
+        return gone.to_vec();
+    }
+    // One was sold, and another was used on the same tick.
+    gone.iter().find(|entry| entry.cost == balance).cloned().into_iter().collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1665,5 +1655,42 @@ impl Serialize for GameEvent {
             map.serialize_entry(&field.name, &field.data)?;
         }
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod sellback_tests {
+    use super::*;
+
+    fn entry(def_idx: u32, cost: i32) -> SellbackEntry {
+        SellbackEntry { def_idx, cost, handle: None }
+    }
+
+    #[test]
+    fn only_a_longer_list_has_a_purchase() {
+        let (kit, smoke, flash) = (entry(51, 1000), entry(45, 300), entry(43, 200));
+        let list = [kit.clone(), smoke.clone(), flash.clone()];
+        assert_eq!(compare_sellback_lists(&[], &list), (vec![], 0));
+        assert_eq!(compare_sellback_lists(&list[..1], &list), (vec![], 1));
+        // The armour took a hit. The other two move up, and both are written again.
+        assert_eq!(compare_sellback_lists(&list, &list[1..]), (vec![kit.clone()], 2));
+        // A second flash is a purchase, although one was there already.
+        let two = [flash.clone(), flash.clone()];
+        assert_eq!(compare_sellback_lists(&two[..1], &two), (vec![], 1));
+        // One is used and another is bought between two packets: the list is as long as before.
+        assert_eq!(compare_sellback_lists(&[smoke.clone(), flash.clone()], &[flash, kit]), (vec![smoke.clone()], 1));
+        assert_eq!(compare_sellback_lists(&[smoke.clone()], &[]), (vec![smoke], 0));
+    }
+
+    #[test]
+    fn sold_back_is_when_the_money_comes_back() {
+        let gone = [entry(45, 300), entry(43, 200)];
+        assert_eq!(sold_back(&gone, 500, -500), gone);
+        assert_eq!(sold_back(&gone, 200, -200), gone[1..]);
+        // Used, or a kill's reward on the same tick.
+        assert!(sold_back(&gone, 0, 0).is_empty());
+        assert!(sold_back(&gone, 300, 0).is_empty());
+        // The match restarts: what was spent goes to 0, and everyone's money is set.
+        assert!(sold_back(&gone, -11_000, -500).is_empty());
     }
 }

@@ -337,6 +337,8 @@ pub struct VectorField {
     pub decoder: Decoder,
     /// Base type of the elements ("uint8", "CHandle", ...)
     pub element_base: String,
+    /// Where to keep how many elements there are, for a vector of structs whose count is needed.
+    pub count_id: Option<u32>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueField {
@@ -414,6 +416,7 @@ impl VectorField {
             field_enum: Box::new(field_enum),
             decoder: UnsignedDecoder,
             element_base,
+            count_id: None,
         }
     }
 }
@@ -530,6 +533,16 @@ pub fn get_decoder_from_field(field: &Field) -> Result<Decoder, DemoParserError>
 }
 
 pub fn get_propinfo(field: &Field, path: &FieldPath) -> Option<FieldInfo> {
+    if let Field::Vector(VectorField { decoder, count_id: Some(id), .. }) = field {
+        return Some(FieldInfo {
+            decoder: *decoder,
+            should_parse: true,
+            prop_id: *id,
+            vec_index: None,
+            vec_size: false,
+            vec_bytes: false,
+        });
+    }
     let mut fi = match field {
         Field::Value(v) => FieldInfo {
             decoder: v.decoder,

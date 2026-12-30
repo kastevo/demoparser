@@ -209,17 +209,18 @@ pub fn compute_needed(pc: &PropController, settings: &ParserInputs) -> NeededSet
                 sp.sellback_entry_prev_helmet,
                 sp.sellback_entry_h_item,
                 sp.weapon_purchase_count,
+                sp.balance,
+                sp.cash_spent_this_round,
+                Some(SELLBACK_COUNT),
             ],
         );
         add(&mut ids, &weapon);
         // The purchase event reports the bought weapon's skin, paint seed, float and stickers.
         ranges.push(weapon_skin);
         for base in [
-            ITEM_PURCHASE_COUNT,
             ITEM_PURCHASE_DEF_IDX,
             ITEM_PURCHASE_COST,
             ITEM_PURCHASE_HANDLE,
-            ITEM_PURCHASE_NEW_DEF_IDX,
         ] {
             ranges.push((base, base + FLATTENED_VEC_MAX_LEN));
         }
@@ -544,6 +545,7 @@ impl<'a> SecondPassParser<'a> {
             // base id means unneeded, without the get_propinfo call.
             let base_id = match field {
                 Field::Value(v) => Some(v.prop_id),
+                Field::Vector(v) if v.count_id.is_some() => v.count_id,
                 Field::Vector(_) => match field.get_inner(0) {
                     Ok(Field::Value(inner)) => Some(inner.prop_id),
                     _ => None,
@@ -929,6 +931,7 @@ impl<'a> SecondPassParser<'a> {
             EntityType::C4 => self.c4_entity_id = Some(*entity_id),
             _ => {}
         };
+        self.sellback_lists.remove(entity_id);
         let entity = Entity {
             entity_id: *entity_id,
             cls_id,
