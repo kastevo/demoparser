@@ -1402,6 +1402,56 @@ mod tests {
         assert!(smokes_with_voxels > 0, "the demo has a smoke with voxel data at tick 43520");
     }
 
+    /// The spare ammunition of a weapon is a list of two. Asked for by name it is whichever was
+    /// sent last, so one of them has to be asked for by its place.
+    #[test]
+    fn one_element_of_a_list() {
+        use crate::second_pass::variants::Variant;
+        let huf = create_huffman_lookup_table();
+        let file = File::open("test_demo.dem").unwrap();
+        let mmap = unsafe { MmapOptions::new().map(&file).unwrap() };
+        let read = |name: &str, vector_props_as_lists: bool| {
+            let settings = ParserInputs {
+                wanted_players: vec![],
+                real_name_to_og_name: AHashMap::default(),
+                wanted_player_props: vec![name.to_string()],
+                wanted_events: vec![],
+                wanted_other_props: vec![],
+                parse_ents: true,
+                wanted_ticks: (1..100_000).step_by(500).collect(),
+                parse_projectiles: false,
+                parse_grenades: false,
+                parse_weapons: false,
+                vector_props_as_lists,
+                only_header: false,
+                list_props: false,
+                only_convars: false,
+                huffman_lookup_table: &huf,
+                order_by_steamid: false,
+                wanted_prop_states: AHashMap::default(),
+                fallback_bytes: None,
+            };
+            let mut output = Parser::new(settings, crate::parse_demo::ParsingMode::ForceSingleThreaded).parse_demo(&mmap).unwrap();
+            let id = output.prop_controller.prop_infos.iter().find(|p| p.prop_name == name).unwrap().id;
+            (output.df.remove(&id).unwrap().data, output.prop_controller.list_names)
+        };
+        let (Some(VarVec::List(lists)), names) = read("m_pReserveAmmo", true) else {
+            panic!("no lists");
+        };
+        let (Some(VarVec::I32(first)), _) = read("m_pReserveAmmo[0]", false) else {
+            panic!("no numbers");
+        };
+        let firsts: Vec<_> = lists.iter().map(|list| list.first().cloned()).collect();
+        assert_eq!(firsts, first.iter().map(|n| n.map(Variant::I32)).collect::<Vec<_>>());
+        assert!(first.iter().flatten().any(|n| *n > 0));
+
+        // An array, a field of the structs in a vector, and the single field with the same last name.
+        let services = "CCSPlayerController.CCSPlayerController_ActionTrackingServices";
+        assert!(names.contains("m_pReserveAmmo"));
+        assert!(names.contains(&format!("{services}.CSPerRoundStats_t.m_iKills")));
+        assert!(!names.contains(&format!("{services}.m_iKills")));
+    }
+
     #[test]
     fn CEconItemAttribute_m_nRefundableCurrency() {
         let prop = (

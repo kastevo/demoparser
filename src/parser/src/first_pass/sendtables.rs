@@ -366,6 +366,8 @@ pub struct ValueField {
     pub collect_vec: bool,
     /// The collected elements are uint8: keep them as Variant::Bytes (compact) instead of a List.
     pub vec_bytes: bool,
+    /// The only element to keep, when one was asked for ("m_pReserveAmmo[0]").
+    pub only_element: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -418,6 +420,7 @@ impl ValueField {
             vec_depth: None,
             collect_vec: false,
             vec_bytes: false,
+            only_element: None,
         }
     }
 }
@@ -555,18 +558,18 @@ pub fn get_propinfo(field: &Field, path: &FieldPath) -> Option<FieldInfo> {
         });
     }
     let mut fi = match field {
-        Field::Value(v) => FieldInfo {
-            decoder: v.decoder,
-            should_parse: v.should_parse,
-            prop_id: v.prop_id,
-            // Element of a collected array/vector: the path reaches the index position
-            vec_index: match (v.collect_vec, v.vec_depth) {
-                (true, Some(d)) if (d as usize) <= path.last => Some(path.path[d as usize] as u32),
-                _ => None,
-            },
-            vec_size: false,
-            vec_bytes: v.vec_bytes,
-        },
+        Field::Value(v) => {
+            // Element of an array/vector: the path reaches the index position
+            let index = v.vec_depth.filter(|d| *d as usize <= path.last).map(|d| path.path[d as usize] as u32);
+            FieldInfo {
+                decoder: v.decoder,
+                should_parse: v.should_parse && (v.only_element.is_none() || v.only_element == index),
+                prop_id: v.prop_id,
+                vec_index: index.filter(|_| v.collect_vec),
+                vec_size: false,
+                vec_bytes: v.vec_bytes,
+            }
+        }
         Field::Vector(v) => match field.get_inner(0) {
             Ok(Field::Value(inner)) => FieldInfo {
                 decoder: v.decoder,

@@ -8,6 +8,7 @@ use crate::second_pass::collect_data::PropType;
 use crate::second_pass::parser_settings::SpecialIDs;
 use crate::second_pass::variants::Variant;
 use ahash::AHashMap;
+use std::collections::BTreeSet;
 
 pub const PLAYER_ENTITY_HANDLE_MISSING: i32 = crate::entity_handle::INVALID_ENTITY_ID;
 pub const SPECTATOR_TEAM_NUM: u32 = 1;
@@ -125,6 +126,10 @@ pub struct PropController {
     pub vector_props_as_lists: bool,
     /// The names that more than one field came to, and the name each of those fields has instead.
     pub shared_names: Vec<SharedName>,
+    /// The names of the fields that have more than one value: an array, a vector, or a field of the
+    /// structs in one. Asked for by its name, such a field gives the value that was sent last. "[2]"
+    /// after the name gives the third one. The two cannot be asked for in one pass.
+    pub list_names: BTreeSet<String>,
     /// Where the field behind each name is (Serializer::paths). See find_prop_name_paths.
     path_of_name: AHashMap<String, String>,
 }
@@ -192,6 +197,7 @@ impl PropController {
             parse_weapons: parse_weapons,
             vector_props_as_lists,
             shared_names: vec![],
+            list_names: BTreeSet::new(),
             path_of_name: AHashMap::default(),
         }
     }
@@ -425,7 +431,7 @@ impl PropController {
         // building a new String per field.
         let (mut name, mut path) = (ser.name.clone(), String::new());
         let class = ser.name.clone();
-        traverse_fields(ser, &mut name, &mut path, 0, &mut |name, path, f| match shared.get(path) {
+        traverse_fields(ser, &mut name, &mut path, 0, None, &mut |name, path, f| match shared.get(path) {
             Some(shared_name) if shared_name == name => self.handle_prop(&format!("{class}.{path}"), f, grenade_or_weapon),
             _ => self.handle_prop(name, f, grenade_or_weapon),
         });
@@ -436,11 +442,16 @@ impl PropController {
     /// class, because those share their names.
     fn find_shared_names(&mut self, ser: &mut Serializer, grenade_or_weapon: bool) -> AHashMap<String, String> {
         let mut names: AHashMap<String, String> = AHashMap::default();
+        let mut lists = vec![];
         let (mut name, mut path) = (ser.name.clone(), String::new());
         // A field in a vector of structs comes by twice, and the last name is the one it keeps.
-        traverse_fields(ser, &mut name, &mut path, 0, &mut |name, path, _| {
+        traverse_fields(ser, &mut name, &mut path, 0, None, &mut |name, path, f| {
             names.insert(path.to_string(), name.to_string());
+            if f.vec_depth.is_some() {
+                lists.push(path.to_string());
+            }
         });
+        let name_of_list: Vec<_> = lists.iter().map(|path| (path, names[path].clone())).collect();
         names.retain(|_, name| !has_ids_of_its_own(name));
         let mut fields_with_name: AHashMap<&str, u32> = AHashMap::default();
         for name in names.values() {
@@ -464,6 +475,11 @@ impl PropController {
         }));
         // In the same order every time.
         self.shared_names[before..].sort();
+        for (path, name) in name_of_list {
+            let name = if shared.contains_key(path) { format!("{}.{path}", ser.name) } else { name };
+            let name = if grenade_or_weapon { strip_class_prefix(&name) } else { &name };
+            self.list_names.insert(name.to_string());
+        }
         shared
     }
     fn set_id(&mut self, weap_prop: &str, f: &mut ValueField, is_grenade_or_weapon: bool) {
@@ -504,43 +520,49 @@ impl PropController {
             prefix_type = Some(*mapping);
         }
 
+        // The name it was asked for by: with the element, if only one was.
+        let asked_name = match f.only_element {
+            Some(element) => format!("{prop_name}[{element}]"),
+            None => prop_name.to_string(),
+        };
+
         if let Some(prop_type) = prefix_type {
-            if self.wanted_player_props.contains(&prop_name.to_string()) {
+            if self.wanted_player_props.contains(&asked_name) {
                 self.prop_infos.push(PropInfo {
                     id: f.prop_id as u32,
                     prop_type: prop_type,
-                    prop_name: prop_name.to_string(),
+                    prop_name: asked_name.clone(),
                     prop_friendly_name: self
                         .real_name_to_og_name
-                        .get(&prop_name.to_string())
-                        .unwrap_or(&prop_name.to_string())
+                        .get(&asked_name)
+                        .unwrap_or(&asked_name)
                         .to_string(),
                     is_player_prop: true,
                 });
             }
-            if self.wanted_other_props.contains(&prop_name.to_string()) {
+            if self.wanted_other_props.contains(&asked_name) {
                 self.prop_infos.push(PropInfo {
                     id: f.prop_id as u32,
                     prop_type: prop_type,
-                    prop_name: prop_name.to_string(),
+                    prop_name: asked_name.clone(),
                     prop_friendly_name: self
                         .real_name_to_og_name
-                        .get(&prop_name.to_string())
-                        .unwrap_or(&(prop_name.to_string()))
+                        .get(&asked_name)
+                        .unwrap_or(&asked_name)
                         .to_string(),
                     is_player_prop: false,
                 })
             }
-            if let Some(wanted_state) = self.wanted_prop_states.get(&prop_name.to_string()) {
+            if let Some(wanted_state) = self.wanted_prop_states.get(&asked_name) {
                 self.wanted_prop_state_infos.push(WantedPropStateInfo {
                     base: PropInfo {
                         id: f.prop_id as u32,
                         prop_type: prop_type,
-                        prop_name: prop_name.to_string(),
+                        prop_name: asked_name.clone(),
                         prop_friendly_name: self
                             .real_name_to_og_name
-                            .get(&prop_name.to_string())
-                            .unwrap_or(&(prop_name.to_string()))
+                            .get(&asked_name)
+                            .unwrap_or(&asked_name)
                             .to_string(),
                         is_player_prop: true,
                     },
@@ -548,6 +570,12 @@ impl PropController {
                 });
             }
         }
+    }
+    /// The element that was asked for, of a field that is a list: "m_pReserveAmmo[0]".
+    fn wanted_element(&self, prop_name: &str) -> Option<u32> {
+        let element = |wanted: &String| wanted.strip_prefix(prop_name)?.strip_prefix('[')?.strip_suffix(']')?.parse().ok();
+        let asked = self.wanted_player_props.iter().chain(&self.wanted_other_props);
+        asked.chain(self.wanted_prop_states.keys()).find_map(element)
     }
     /// `grenade_or_weapon` is `is_grenade_or_weapon(full_name)`, computed once per class.
     pub fn handle_prop(&mut self, full_name: &str, f: &mut ValueField, grenade_or_weapon: bool) {
@@ -560,6 +588,7 @@ impl PropController {
         let prop_already_exists = self.name_to_id.contains_key(prop_name);
         self.set_id(prop_name, f, grenade_or_weapon);
 
+        f.only_element = f.vec_depth.and_then(|_| self.wanted_element(prop_name));
         if !prop_already_exists {
             self.insert_propinfo(prop_name, grenade_or_weapon, f);
         }
@@ -649,12 +678,14 @@ impl PropController {
 
 /// Walks the values of a serializer, and hands each to `visit` with its name and where it is.
 /// `name` and `path` hold those of the serializer being walked and are restored before returning;
-/// `depth` is the length of the field path to it.
+/// `depth` is the length of the field path to it. `list_depth` is where the path has the index of the
+/// element, when the serializer is one of those in a vector.
 fn traverse_fields(
     ser: &mut Serializer,
     name: &mut String,
     path: &mut String,
     depth: usize,
+    list_depth: Option<u8>,
     visit: &mut dyn FnMut(&str, &str, &mut ValueField),
 ) {
     let (name_len, parent_len) = (name.len(), path.len());
@@ -664,16 +695,17 @@ fn traverse_fields(
         push_segment(path, segment);
         match f {
             Field::Value(x) => {
+                x.vec_depth = list_depth;
                 push_segment(name, &x.name);
                 visit(name, path, x);
             }
             Field::Serializer(ser) => {
                 push_segment(name, &ser.serializer.name);
-                traverse_fields(&mut ser.serializer, name, path, path_len, visit);
+                traverse_fields(&mut ser.serializer, name, path, path_len, list_depth, visit);
             }
             Field::Pointer(ser) => {
                 push_segment(name, &ser.serializer.name);
-                traverse_fields(&mut ser.serializer, name, path, path_len, visit);
+                traverse_fields(&mut ser.serializer, name, path, path_len, list_depth, visit);
             }
             Field::Array(ser) => {
                 let is_bytes = ser.element_base == "uint8";
@@ -698,6 +730,7 @@ fn traverse_fields(
                             let vector_len = path.len();
                             for (f, segment) in s.serializer.fields.iter_mut().zip(&s.serializer.paths) {
                                 if let Field::Value(v) = f {
+                                    v.vec_depth = Some(path_len as u8);
                                     push_segment(name, &v.name);
                                     push_segment(path, segment);
                                     visit(name, path, v);
@@ -708,7 +741,7 @@ fn traverse_fields(
                             // Same fields again, named through the inner serializer and
                             // with the parent's path (not including this vector's index).
                             push_segment(name, &s.serializer.name);
-                            traverse_fields(&mut s.serializer, name, path, depth, visit);
+                            traverse_fields(&mut s.serializer, name, path, depth, Some(path_len as u8), visit);
                         }
                         Field::Value(x) => {
                             x.vec_depth = Some(path_len as u8);
