@@ -12,6 +12,7 @@ use crate::maps::demo_cmd_type_from_int;
 use crate::second_pass::collect_data::ProjectileRecord;
 use crate::second_pass::entities::Entity;
 use crate::second_pass::game_events::GameEvent;
+use crate::second_pass::objects::ObjectRecord;
 use crate::second_pass::parser_settings::SecondPassParser;
 use crate::second_pass::parser_settings::*;
 use crate::second_pass::variants::PropColumn;
@@ -72,6 +73,7 @@ pub struct SecondPassOutput {
     pub uniq_prop_names: AHashSet<String>,
     pub prop_info: PropController,
     pub projectiles: Vec<ProjectileRecord>,
+    pub objects: Vec<ObjectRecord>,
     pub ptr: usize,
     pub voice_data: Vec<(i32, CsvcMsgVoiceData)>,
     pub df_per_player: AHashMap<u64, AHashMap<u32, PropColumn>>,

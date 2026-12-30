@@ -11,6 +11,7 @@ use crate::first_pass::stringtables::UserInfo;
 use crate::maps::demo_cmd_type_from_int;
 
 use crate::second_pass::decoder::QfMapper;
+use crate::second_pass::objects::WantedObject;
 use crate::second_pass::other_netmessages::Class;
 use ahash::AHashMap;
 use ahash::AHashSet;
@@ -67,6 +68,7 @@ pub struct FirstPassOutput<'a> {
     pub header: AHashMap<String, String>,
     pub order_by_steamid: bool,
     pub list_props: bool,
+    pub wanted_objects: &'a [WantedObject],
 }
 #[derive(Debug)]
 pub struct Frame {
@@ -226,6 +228,7 @@ impl<'a> FirstPassParser<'a> {
             stringtable_players: self.stringtable_players.clone(),
             added_temp_props: self.added_temp_props.clone(),
             list_props: self.list_props,
+            wanted_objects: &self.wanted_objects,
         })
     }
     fn fallback_if_first_pass_missing_data(&mut self) -> Result<(), DemoParserError> {

@@ -2,6 +2,7 @@ pub mod collect_data;
 pub mod decoder;
 pub mod entities;
 pub mod game_events;
+pub mod objects;
 pub mod other_netmessages;
 pub mod parser;
 pub mod parser_settings;

@@ -12,6 +12,7 @@ use crate::second_pass::entities::Entity;
 use crate::second_pass::entities::PlayerMetaData;
 use crate::second_pass::game_events::GameEvent;
 use crate::second_pass::game_events::SellbackEntry;
+use crate::second_pass::objects::{object_classes, object_prop_ids, ObjectClass, ObjectRecord};
 use crate::second_pass::other_netmessages::Class;
 use crate::second_pass::parser::SecondPassOutput;
 use crate::second_pass::path_ops::FieldPath;
@@ -133,6 +134,9 @@ pub struct SecondPassParser<'a> {
     /// How far the server's tick count is ahead of the demo's. The same all through a demo.
     pub server_ticks_ahead: Option<i32>,
     pub list_props: bool,
+    /// Per class id: what to return of the classes the user asked for. Empty when none were.
+    pub object_classes: Vec<Option<ObjectClass>>,
+    pub object_records: Vec<ObjectRecord>,
 }
 #[derive(Debug, Clone)]
 pub struct Teams {
@@ -209,6 +213,7 @@ impl<'a> SecondPassParser<'a> {
             uniq_prop_names: self.uniq_prop_names,
             prop_info: PropController::new(vec![], vec![], AHashMap::default(), AHashMap::default(), false, &["none".to_string()], false, false, false),
             projectiles: self.projectile_records,
+            objects: self.object_records,
             ptr: self.ptr,
             df_per_player: self.df_per_player,
             entities: self.entities,
@@ -229,6 +234,8 @@ impl<'a> SecondPassParser<'a> {
         let args: Vec<String> = env::args().collect();
         let debug = if args.len() > 2 { args[2] == "true" } else { false };
 
+        let object_classes = object_classes(first_pass_output.cls_by_id, first_pass_output.prop_controller, first_pass_output.wanted_objects);
+
         Ok(SecondPassParser {
             velocity_history: AHashMap::default(),
             uniq_prop_names: AHashSet::default(),
@@ -243,7 +250,11 @@ impl<'a> SecondPassParser<'a> {
             df_per_player: AHashMap::default(),
             voice_data: vec![],
             class_bounds: vec![],
-            needed_ids: crate::second_pass::entities::compute_needed(&first_pass_output.prop_controller, &first_pass_output.settings),
+            needed_ids: crate::second_pass::entities::compute_needed(
+                &first_pass_output.prop_controller,
+                &first_pass_output.settings,
+                object_prop_ids(&object_classes),
+            ),
             needed_mode: !debug && !first_pass_output.list_props,
             projectile_class_cache: std::cell::RefCell::new(vec![]),
             paths: vec![
@@ -295,6 +306,8 @@ impl<'a> SecondPassParser<'a> {
             huffman_lookup_table: &first_pass_output.settings.huffman_lookup_table,
             header: HashMap::default(),
             list_props: first_pass_output.list_props,
+            object_classes,
+            object_records: vec![],
         })
     }
 }

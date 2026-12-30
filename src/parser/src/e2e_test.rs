@@ -1175,6 +1175,7 @@ mod tests {
     use crate::first_pass::prop_controller::*;
     use crate::parse_demo::DemoOutput;
     use crate::parse_demo::Parser;
+    use crate::parse_demo::ParsingMode;
     use crate::second_pass::game_events::EventField;
     use crate::second_pass::game_events::GameEvent;
     use crate::second_pass::parser_settings::create_huffman_lookup_table;
@@ -1223,6 +1224,110 @@ mod tests {
         let steamids = output.df.get(&STEAMID_ID).unwrap();
 
         assert_eq!(steamids.data, Some(VarVec::U64(vec![Some(76561198244754626), Some(76561198244754626)])));
+    }
+
+    const BOMB_EVENTS: [&str; 3] = ["bomb_planted", "bomb_exploded", "bomb_defused"];
+
+    /// The parser gives events or rows of players in one pass, so no events means rows.
+    fn with_objects(mode: ParsingMode, events: &[&str], wanted: Vec<crate::second_pass::objects::WantedObject>) -> crate::parse_demo::DemoOutput {
+        let huf = create_huffman_lookup_table();
+        let settings = ParserInputs {
+            wanted_players: vec![],
+            real_name_to_og_name: AHashMap::default(),
+            wanted_player_props: vec!["X".to_string()],
+            wanted_events: events.iter().map(|event| event.to_string()).collect(),
+            wanted_other_props: vec![],
+            parse_ents: true,
+            wanted_ticks: vec![10000, 20000],
+            parse_projectiles: false,
+            parse_grenades: false,
+            parse_weapons: false,
+            vector_props_as_lists: false,
+            only_header: false,
+            list_props: false,
+            only_convars: false,
+            huffman_lookup_table: &huf,
+            order_by_steamid: false,
+            wanted_prop_states: AHashMap::default(),
+            fallback_bytes: None,
+        };
+        let mut parser = Parser::new(settings, mode).with_objects(wanted);
+        let file = File::open("test_demo.dem").unwrap();
+        let mmap = unsafe { MmapOptions::new().map(&file).unwrap() };
+        parser.parse_demo(&mmap).unwrap()
+    }
+
+    /// A planted bomb is there from the tick of its event on, and a prop is reported when it changes.
+    #[test]
+    fn objects_of_a_class() {
+        use crate::second_pass::objects::{ObjectChange, WantedObject};
+        use crate::second_pass::variants::Variant;
+        let wanted = |class: &str, props: &[&str]| WantedObject {
+            class: class.to_string(),
+            props: props.iter().map(|prop| prop.to_string()).collect(),
+        };
+        // Normal mode: asking for objects takes one thread by itself.
+        let output = with_objects(ParsingMode::Normal, &BOMB_EVENTS, vec![
+            wanted("CPlantedC4", &["m_nBombSite", "m_bBombDefused", "m_bHasExploded", "m_noSuchProp"]),
+            // No word of this name is in the list of classes that are always read.
+            wanted("CDynamicProp", &["m_nSolidType", "CBodyComponentBaseAnimGraph.m_cellX"]),
+            wanted("CNoSuchClass", &["m_nSolidType"]),
+        ]);
+        let ticks_of = |name: &str| output.game_events.iter().filter(|e| e.name == name).map(|e| e.tick).collect::<Vec<_>>();
+        let of_bomb = |test: &dyn Fn(&crate::second_pass::objects::ObjectRecord) -> bool| {
+            output.objects.iter().filter(|o| o.class == "CPlantedC4" && test(o)).map(|o| o.tick).collect::<Vec<_>>()
+        };
+        let turned_true = |prop: &str| of_bomb(&|o| o.props.iter().any(|(name, value)| name == prop && *value == Variant::Bool(true)));
+
+        assert!(!ticks_of("bomb_planted").is_empty());
+        assert_eq!(of_bomb(&|o| o.change == ObjectChange::Created), ticks_of("bomb_planted"));
+        assert_eq!(turned_true("m_bBombDefused"), ticks_of("bomb_defused"));
+        assert_eq!(turned_true("m_bHasExploded"), ticks_of("bomb_exploded"));
+
+        assert!(output.objects.iter().any(|o| o.class == "CDynamicProp" && o.props.len() == 2));
+        assert!(output.objects.iter().all(|o| o.class != "CNoSuchClass"));
+        assert!(output.objects.windows(2).all(|two| two[0].tick <= two[1].tick));
+
+        // An id is created, updated and removed in that order, and only then used again.
+        let mut there = std::collections::BTreeSet::new();
+        for object in &output.objects {
+            match object.change {
+                ObjectChange::Created => assert!(there.insert(object.entity_id)),
+                ObjectChange::Updated => assert!(there.contains(&object.entity_id) && !object.props.is_empty()),
+                ObjectChange::Removed => assert!(there.remove(&object.entity_id)),
+            }
+        }
+    }
+
+    /// Nothing is returned unless asked for, and asking changes nothing else.
+    #[test]
+    fn objects_leave_the_rest_alone() {
+        use crate::second_pass::objects::WantedObject;
+        let with_and_without = |events: &[&str]| {
+            let prop = WantedObject {
+                class: "CDynamicProp".to_string(),
+                props: vec!["m_nSolidType".to_string()],
+            };
+            let (with, without) = (
+                with_objects(ParsingMode::ForceSingleThreaded, events, vec![prop]),
+                with_objects(ParsingMode::ForceSingleThreaded, events, vec![]),
+            );
+            assert!(!with.objects.is_empty());
+            assert!(without.objects.is_empty());
+            (with, without)
+        };
+        let events = |output: &crate::parse_demo::DemoOutput| {
+            let mut events: Vec<_> = output.game_events.iter().map(|e| (e.tick, e.name.clone(), format!("{:?}", e.fields))).collect();
+            events.sort();
+            events
+        };
+        let (with, without) = with_and_without(&BOMB_EVENTS);
+        assert!(!events(&without).is_empty());
+        assert_eq!(events(&without), events(&with));
+
+        let (with, without) = with_and_without(&[]);
+        assert!(!without.df.is_empty());
+        assert_eq!(without.df, with.df);
     }
 
     /// Array/vector props requested as extras come back whole: m_firePositions of the fire

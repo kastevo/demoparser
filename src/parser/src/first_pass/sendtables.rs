@@ -161,6 +161,7 @@ impl<'a> FirstPassParser<'a> {
                 || ser.name.contains("Molo")
                 || ser.name.contains("Inc")
                 || ser.name.contains("Infer")
+                || self.wanted_objects.iter().any(|wanted| wanted.class == ser.name)
             {
                 // Assign id to each prop and other metadata things.
                 // When collecting values we use the id as key.

@@ -12,6 +12,7 @@ use crate::first_pass::sendtables::FieldInfo;
 use crate::first_pass::sendtables::Serializer;
 use crate::second_pass::collect_data::PropType;
 use crate::second_pass::game_events::GameEventInfo;
+use crate::second_pass::objects::ObjectChange;
 use crate::second_pass::other_netmessages::Class;
 use crate::second_pass::parser_settings::SecondPassParser;
 use crate::second_pass::path_ops::*;
@@ -83,7 +84,8 @@ impl NeededSet {
     }
 }
 
-pub fn compute_needed(pc: &PropController, settings: &ParserInputs) -> NeededSet {
+/// `object_props` are the prop ids of the objects asked for with `Parser::with_objects`.
+pub fn compute_needed(pc: &PropController, settings: &ParserInputs, object_props: Vec<u32>) -> NeededSet {
     use crate::first_pass::prop_controller::*;
     let sp = &pc.special_ids;
     let mut ids: AHashSet<u32> = AHashSet::default();
@@ -93,6 +95,7 @@ pub fn compute_needed(pc: &PropController, settings: &ParserInputs) -> NeededSet
     // Requested props (normal field ids) and prop-state filters.
     ids.extend(pc.prop_infos.iter().map(|p| p.id));
     ids.extend(pc.wanted_prop_state_infos.iter().map(|p| p.base.id));
+    ids.extend(object_props);
     // Core bookkeeping, always: player identity/linking on controllers, team entities, round and
     // match counters on the rules entity, weapon/grenade owner handles. None of it is on pawns.
     add(&mut ids, &[sp.teamnum, sp.player_name, sp.steamid, sp.player_pawn, sp.team_team_num]);
@@ -366,6 +369,7 @@ impl<'a> SecondPassParser<'a> {
 
             match cmd {
                 EntityCmd::Delete => {
+                    self.record_object(entity_id, ObjectChange::Removed, &[]);
                     self.projectiles.remove(&entity_id);
                     self.weapons.remove(&entity_id);
                     if let Some(entry) = self.entities.get_mut(entity_id as usize) {
@@ -374,6 +378,8 @@ impl<'a> SecondPassParser<'a> {
                 }
                 EntityCmd::CreateAndUpdate => {
                     let bits_this_entity = offsets_reader.read_varint()?;
+                    // An entity can be replaced without a delete.
+                    self.record_object(entity_id, ObjectChange::Removed, &[]);
                     self.create_new_entity(&mut bitreader, &entity_id, &mut events_to_emit)?;
                     if self.needed_mode {
                         // The offset covers the update after the create header.
@@ -382,6 +388,7 @@ impl<'a> SecondPassParser<'a> {
                     } else {
                         self.update_entity(&mut bitreader, entity_id, false, &mut events_to_emit, is_fullpacket)?;
                     }
+                    self.record_object(entity_id, ObjectChange::Created, &[]);
                 }
                 EntityCmd::Update => {
                     if msg.has_pvs_vis_bits_deprecated() != 0 {
@@ -391,12 +398,16 @@ impl<'a> SecondPassParser<'a> {
                         }
                     }
                     let bits_this_entity = offsets_reader.read_varint()?;
+                    let before = self.object_before_update(entity_id);
                     if self.needed_mode {
                         let end = bitreader.bit_pos() + bits_this_entity as usize;
                         self.update_entity_needed(&mut bitreader, entity_id, end, &mut events_to_emit, is_fullpacket, false)?;
-                        continue;
+                    } else {
+                        self.update_entity(&mut bitreader, entity_id, false, &mut events_to_emit, is_fullpacket)?;
                     }
-                    self.update_entity(&mut bitreader, entity_id, false, &mut events_to_emit, is_fullpacket)?;
+                    if let Some(before) = before {
+                        self.record_object(entity_id, ObjectChange::Updated, &before);
+                    }
                 }
             }
         }

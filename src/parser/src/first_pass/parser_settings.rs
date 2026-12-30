@@ -7,6 +7,7 @@ use crate::first_pass::stringtables::UserInfo;
 use crate::maps::FRIENDLY_NAMES_MAPPING;
 use crate::maps::NON_MULTITHREADABLE_PROPS;
 use crate::second_pass::decoder::QfMapper;
+use crate::second_pass::objects::WantedObject;
 use crate::second_pass::other_netmessages::Class;
 use crate::second_pass::parser_settings::PlayerEndMetaData;
 use crate::second_pass::parser_settings::SpecialIDs;
@@ -51,6 +52,8 @@ pub struct ParserInputs<'a> {
 
 pub struct FirstPassParser<'a> {
     pub added_temp_props: Vec<String>,
+    /// Set by `Parser::with_objects`.
+    pub wanted_objects: Vec<WantedObject>,
     pub real_name_to_og_name: AHashMap<String, String>,
     pub fullpacket_offsets: Vec<usize>,
     pub ptr: usize,
@@ -122,6 +125,7 @@ impl<'a> FirstPassParser<'a> {
             cls_by_id_set: false,
             qf_map_set: false,
             real_name_to_og_name: inputs.real_name_to_og_name.clone(),
+            wanted_objects: vec![],
             prop_controller: PropController::new(
                 inputs.wanted_player_props.clone(),
                 inputs.wanted_other_props.clone(),

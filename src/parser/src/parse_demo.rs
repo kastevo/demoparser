@@ -5,6 +5,7 @@ use crate::first_pass::prop_controller::{PropController, NAME_ID, STEAMID_ID, TI
 use crate::first_pass::read_bits::DemoParserError;
 use crate::second_pass::collect_data::ProjectileRecord;
 use crate::second_pass::game_events::{EventField, GameEvent};
+use crate::second_pass::objects::{ObjectRecord, WantedObject};
 use crate::second_pass::parser::SecondPassOutput;
 use crate::second_pass::parser_settings::*;
 use crate::second_pass::variants::VarVec;
@@ -54,6 +55,8 @@ pub struct DemoOutput {
     pub game_events_counter: AHashSet<String>,
     pub uniq_prop_names: Vec<String>,
     pub projectiles: Vec<ProjectileRecord>,
+    /// Every change of the objects asked for with `Parser::with_objects`, in the order of the demo.
+    pub objects: Vec<ObjectRecord>,
     pub voice_data: Vec<(i32, CsvcMsgVoiceData)>,
     pub prop_controller: PropController,
     pub df_per_player: AHashMap<u64, AHashMap<u32, PropColumn>>,
@@ -61,6 +64,7 @@ pub struct DemoOutput {
 
 pub struct Parser<'a> {
     input: ParserInputs<'a>,
+    wanted_objects: Vec<WantedObject>,
     pub parsing_mode: ParsingMode,
 }
 #[derive(PartialEq)]
@@ -74,22 +78,31 @@ impl<'a> Parser<'a> {
     pub fn new(input: ParserInputs<'a>, parsing_mode: ParsingMode) -> Self {
         Parser {
             input: input,
+            wanted_objects: vec![],
             parsing_mode: parsing_mode,
         }
+    }
+    /// Also return every change of the objects of these classes, in `DemoOutput::objects`.
+    ///
+    /// The demo is then parsed on one thread, whatever the mode: a thread that starts in the
+    /// middle cannot tell an object that was already there from a new one.
+    pub fn with_objects(mut self, wanted: Vec<WantedObject>) -> Self {
+        self.wanted_objects = wanted;
+        self
     }
     pub fn parse_demo(&mut self, demo_bytes: &[u8]) -> Result<DemoOutput, DemoParserError> {
         let demo_bytes = frame_bytes(demo_bytes);
         let _prof = std::env::var("CS2_PROF").is_ok();
         let _t = std::time::Instant::now();
         let mut first_pass_parser = FirstPassParser::new(&self.input);
+        first_pass_parser.wanted_objects = self.wanted_objects.clone();
         let first_pass_output = first_pass_parser.parse_demo(demo_bytes, false)?;
         if _prof {
             eprintln!("[prof] first_pass: {:.3}s", _t.elapsed().as_secs_f64());
         }
-        if self.parsing_mode == ParsingMode::Normal
-            && check_multithreadability(&self.input.wanted_player_props)
-            && !(self.parsing_mode == ParsingMode::ForceSingleThreaded)
-            || self.parsing_mode == ParsingMode::ForceMultiThreaded
+        if self.wanted_objects.is_empty()
+            && (self.parsing_mode == ParsingMode::Normal && check_multithreadability(&self.input.wanted_player_props)
+                || self.parsing_mode == ParsingMode::ForceMultiThreaded)
         {
             return self.second_pass_multi_threaded(demo_bytes, first_pass_output);
         } else {
@@ -254,6 +267,7 @@ impl<'a> Parser<'a> {
                 header: Some(first_pass_output.header),
                 game_events_counter: output.game_events_counter,
                 projectiles: output.projectiles,
+                objects: output.objects,
                 voice_data: output.voice_data,
                 df_per_player: pp,
                 uniq_prop_names: all_prop_names,
@@ -330,6 +344,8 @@ impl<'a> Parser<'a> {
             header: Some(first_pass_output.header),
             game_events_counter: all_game_events,
             projectiles,
+            // Asking for objects always takes one thread.
+            objects: vec![],
             voice_data,
             df_per_player: pp,
             uniq_prop_names: all_prop_names,
