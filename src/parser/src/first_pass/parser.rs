@@ -390,6 +390,7 @@ impl<'a> FirstPassParser<'a> {
                 name: "None".to_string(),
                 serializer: Serializer {
                     fields: vec![],
+                    paths: vec![],
                     name: "None".to_string(),
                 },
             };

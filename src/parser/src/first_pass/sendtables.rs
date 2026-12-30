@@ -28,6 +28,7 @@ use csgoproto::ProtoFlattenedSerializerT;
 use lazy_static::lazy_static;
 use prost::Message;
 use regex::Regex;
+use std::sync::Arc;
 
 lazy_static! {
     static ref RE: Regex = Regex::new(r"([^<\[\*]+)(<\s(.*)\s>)?(\*)?(\[(.*)\])?").unwrap();
@@ -40,6 +41,9 @@ lazy_static! {
 pub struct Serializer {
     pub name: String,
     pub fields: Vec<Field>,
+    /// Where each field of `fields` is, in the demo's own words: "m_vecVelocity.m_vecX". Unlike
+    /// the names of props, which hold the types of the structs on the way, no two are the same.
+    pub paths: Vec<Arc<str>>,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct FieldInfo {
@@ -190,7 +194,8 @@ impl<'a> FirstPassParser<'a> {
         // a Field::None by default but could also return whatever is the found field (which
         // currently overwrites the entry) and then collect that iterator into a vec
         let mut fields_this_ser: Vec<Field> = vec![Field::None; serializer_msg.fields_index.len()];
-        for (idx, field_this_ser) in fields_this_ser.iter_mut().enumerate() {
+        let mut paths: Vec<Arc<str>> = vec![Arc::from(""); serializer_msg.fields_index.len()];
+        for (idx, (field_this_ser, path)) in fields_this_ser.iter_mut().zip(&mut paths).enumerate() {
             let fi = match serializer_msg.fields_index.get(idx) {
                 Some(i) => *i as usize,
                 None => continue,
@@ -208,12 +213,17 @@ impl<'a> FirstPassParser<'a> {
                 if let Some(field) = &f.field_enum_type {
                     *field_this_ser = field.clone()
                 }
+                *path = match f.send_node.as_str() {
+                    "" | "(root)" => Arc::from(f.var_name.as_str()),
+                    send_node => Arc::from(format!("{}.{}", send_node, f.var_name)),
+                };
             }
         }
 
         Ok(Serializer {
             name: sid.clone(),
             fields: fields_this_ser,
+            paths,
         })
     }
 
@@ -971,5 +981,95 @@ mod tests {
         for high_value in [1.0, 255.0, 1073741824.0] {
             assert_eq!(parse_integer_float(high_value).unwrap().map.len(), 1, "{high_value}");
         }
+    }
+
+    /// A demo's classes, each a list of (send node, name) of its fields. All are float32.
+    fn prop_controller_for(classes: &[(&str, &[(&str, &str)])]) -> PropController {
+        let mut symbols = vec!["float32".to_string()];
+        let mut symbol = |text: &str| {
+            symbols.push(text.to_string());
+            Some(symbols.len() as i32 - 1)
+        };
+        let (mut fields, mut serializers) = (vec![], vec![]);
+        for (class, its_fields) in classes {
+            let first = fields.len() as i32;
+            for (send_node, var_name) in *its_fields {
+                fields.push(ProtoFlattenedSerializerFieldT {
+                    var_type_sym: Some(0),
+                    var_name_sym: symbol(var_name),
+                    send_node_sym: symbol(send_node),
+                    ..Default::default()
+                });
+            }
+            serializers.push(ProtoFlattenedSerializerT {
+                serializer_name_sym: symbol(class),
+                serializer_version: Some(0),
+                fields_index: (first..fields.len() as i32).collect(),
+            });
+        }
+        let msg = CsvcMsgFlattenedSerializer { symbols, serializers, fields };
+        let huffman = vec![];
+        let settings = ParserInputs {
+            real_name_to_og_name: AHashMap::default(),
+            wanted_players: vec![],
+            wanted_player_props: vec!["CCSPlayerPawn.m_vecVelocity.m_vecX".to_string(), "CCSPlayerPawn.m_vecX".to_string()],
+            wanted_other_props: vec![],
+            wanted_prop_states: AHashMap::default(),
+            wanted_ticks: vec![],
+            wanted_events: vec![],
+            parse_ents: true,
+            parse_projectiles: false,
+            parse_grenades: false,
+            parse_weapons: false,
+            vector_props_as_lists: false,
+            only_header: false,
+            only_convars: false,
+            huffman_lookup_table: &huffman,
+            order_by_steamid: false,
+            list_props: false,
+            fallback_bytes: None,
+        };
+        let mut parser = FirstPassParser::new(&settings);
+        parser.sendtable_message = Some(CDemoSendTables {
+            data: Some(msg.encode_length_delimited_to_vec().into()),
+        });
+        parser.parse_sendtable().unwrap().2
+    }
+
+    const VELOCITY_AND_VIEW: &[(&str, &str)] = &[("m_vecVelocity", "m_vecX"), ("m_vecViewOffset", "m_vecX"), ("", "m_iHealth")];
+
+    /// The pawn's velocity and its view offset are both sent as m_vecX, m_vecY and m_vecZ. With one
+    /// id for both, velocity z came back as the eye height on nearly every tick on the ground.
+    #[test]
+    fn fields_with_one_name_get_a_name_and_an_id_each() {
+        let pc = prop_controller_for(&[("CCSPlayerPawn", VELOCITY_AND_VIEW)]);
+        let velocity = pc.name_to_id["CCSPlayerPawn.m_vecVelocity.m_vecX"];
+        assert_ne!(velocity, pc.name_to_id["CCSPlayerPawn.m_vecViewOffset.m_vecX"]);
+        assert!(!pc.name_to_id.contains_key("CCSPlayerPawn.m_vecX"));
+        assert!(pc.name_to_id.contains_key("CCSPlayerPawn.m_iHealth"));
+        // Asked for by its new name it is found, and by the old one nothing is.
+        let found: Vec<_> = pc.prop_infos.iter().filter(|p| p.prop_name.contains("m_vec")).map(|p| p.id).collect();
+        assert_eq!(found, [velocity]);
+        let paths: Vec<_> = pc.shared_names.iter().map(|s| (s.class.as_str(), s.name.as_str(), s.path.as_str())).collect();
+        assert_eq!(
+            paths,
+            [
+                ("CCSPlayerPawn", "m_vecX", "m_vecVelocity.m_vecX"),
+                ("CCSPlayerPawn", "m_vecX", "m_vecViewOffset.m_vecX")
+            ]
+        );
+    }
+
+    /// Weapons and grenades have one name and id for a field of all their classes.
+    #[test]
+    fn one_name_for_all_weapons_is_never_two_different_fields() {
+        let velocity: &[(&str, &str)] = &[("m_vecVelocity", "m_vecX")];
+        let same = prop_controller_for(&[("CSmokeGrenadeProjectile", velocity), ("CFlashbangProjectile", velocity)]);
+        assert!(same.name_to_id.contains_key("m_vecX"));
+        assert_eq!(same.shared_names, []);
+
+        let other = prop_controller_for(&[("CSmokeGrenadeProjectile", velocity), ("CFlashbangProjectile", &[("m_vecViewOffset", "m_vecX")])]);
+        assert_ne!(other.name_to_id["m_vecX"], other.name_to_id["m_vecViewOffset.m_vecX"]);
+        assert_eq!(other.shared_names.len(), 1);
     }
 }

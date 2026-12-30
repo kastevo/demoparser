@@ -123,6 +123,21 @@ pub struct PropController {
     pub parse_weapons: bool,
     /// Keep whole arrays/vectors for wanted props (see ParserInputs::vector_props_as_lists)
     pub vector_props_as_lists: bool,
+    /// The names that more than one field came to, and the name each of those fields has instead.
+    pub shared_names: Vec<SharedName>,
+    /// Where the field behind each name is (Serializer::paths). See find_prop_name_paths.
+    path_of_name: AHashMap<String, String>,
+}
+
+/// One of the fields that came to the same name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SharedName {
+    /// "CCSPlayerPawn"
+    pub class: String,
+    /// The name without the class: "m_vecX"
+    pub name: String,
+    /// The name it has instead, without the class: "m_vecVelocity.m_vecX"
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +191,8 @@ impl PropController {
             parse_projectiles: parse_projectiles,
             parse_weapons: parse_weapons,
             vector_props_as_lists,
+            shared_names: vec![],
+            path_of_name: AHashMap::default(),
         }
     }
 
@@ -392,14 +409,62 @@ impl PropController {
             is_player_prop: true,
         });
     }
+    /// Gives every field of a class its name and its prop id.
+    ///
+    /// A name is the class, the types of the structs on the way and the field's own name. Two
+    /// fields can come to the same name: the pawn's m_vecVelocity and m_vecViewOffset both have an
+    /// m_vecX. With one id, one would overwrite the other. Then each is named by where it is
+    /// instead ("CCSPlayerPawn.m_vecVelocity.m_vecX"), and the name they shared is gone, so that
+    /// nobody can read a mix of the two.
     pub fn find_prop_name_paths(&mut self, ser: &mut Serializer) {
         // Every prop name starts with the class (root serializer) name, and that first segment
         // alone decides whether the props are weapon/grenade props: work it out once per class.
         let grenade_or_weapon = is_grenade_or_weapon(&ser.name);
+        let shared = self.find_shared_names(ser, grenade_or_weapon);
         // One name buffer for the whole traversal: segments are pushed and truncated instead of
         // building a new String per field.
-        let mut name = ser.name.clone();
-        self.traverse_fields(&mut ser.fields, &mut name, 0, grenade_or_weapon)
+        let (mut name, mut path) = (ser.name.clone(), String::new());
+        let class = ser.name.clone();
+        traverse_fields(ser, &mut name, &mut path, 0, &mut |name, path, f| match shared.get(path) {
+            Some(shared_name) if shared_name == name => self.handle_prop(&format!("{class}.{path}"), f, grenade_or_weapon),
+            _ => self.handle_prop(name, f, grenade_or_weapon),
+        });
+    }
+
+    /// The fields that cannot have their usual name, because another field has it: that name, by
+    /// where the field is. The other field is in the same class, or in another weapon or grenade
+    /// class, because those share their names.
+    fn find_shared_names(&mut self, ser: &mut Serializer, grenade_or_weapon: bool) -> AHashMap<String, String> {
+        let mut names: AHashMap<String, String> = AHashMap::default();
+        let (mut name, mut path) = (ser.name.clone(), String::new());
+        // A field in a vector of structs comes by twice, and the last name is the one it keeps.
+        traverse_fields(ser, &mut name, &mut path, 0, &mut |name, path, _| {
+            names.insert(path.to_string(), name.to_string());
+        });
+        names.retain(|_, name| !has_ids_of_its_own(name));
+        let mut fields_with_name: AHashMap<&str, u32> = AHashMap::default();
+        for name in names.values() {
+            *fields_with_name.entry(name).or_default() += 1;
+        }
+        let mut shared = AHashMap::default();
+        for (path, name) in &names {
+            let general_name = if grenade_or_weapon { strip_class_prefix(name) } else { name };
+            let is_free = self.path_of_name.get(general_name).map_or(true, |other| other == path);
+            if fields_with_name[name.as_str()] > 1 || !is_free {
+                shared.insert(path.clone(), name.clone());
+            } else {
+                self.path_of_name.insert(general_name.to_string(), path.clone());
+            }
+        }
+        let before = self.shared_names.len();
+        self.shared_names.extend(shared.iter().map(|(path, name)| SharedName {
+            class: ser.name.clone(),
+            name: strip_class_prefix(name).to_string(),
+            path: path.clone(),
+        }));
+        // In the same order every time.
+        self.shared_names[before..].sort();
+        shared
     }
     fn set_id(&mut self, weap_prop: &str, f: &mut ValueField, is_grenade_or_weapon: bool) {
         match self.name_to_id.get(weap_prop) {
@@ -580,77 +645,98 @@ impl PropController {
             };
         }
     }
-    /// Walks the fields of a serializer. `name` holds the dotted name of the serializer being
-    /// walked and is restored before returning; `depth` is the length of the field path to it.
-    fn traverse_fields(&mut self, fields: &mut [Field], name: &mut String, depth: usize, grenade_or_weapon: bool) {
-        let name_len = name.len();
-        // Field path of the current field: the parent's path plus its index.
-        let path_len = depth + 1;
-        for f in fields.iter_mut() {
-            match f {
-                Field::Value(x) => {
-                    push_segment(name, &x.name);
-                    self.handle_prop(name, x, grenade_or_weapon);
-                }
-                Field::Serializer(ser) => {
-                    push_segment(name, &ser.serializer.name);
-                    self.traverse_fields(&mut ser.serializer.fields, name, path_len, grenade_or_weapon);
-                }
-                Field::Pointer(ser) => {
-                    push_segment(name, &ser.serializer.name);
-                    self.traverse_fields(&mut ser.serializer.fields, name, path_len, grenade_or_weapon);
-                }
-                Field::Array(ser) => {
-                    let is_bytes = ser.element_base == "uint8";
-                    if let Field::Value(v) = ser.field_enum.as_mut() {
-                        // Element index sits right after the array field in the path
-                        v.vec_depth = Some(path_len as u8);
-                        v.vec_bytes = is_bytes;
-                        push_segment(name, &v.name);
-                        self.handle_prop(name, v, grenade_or_weapon);
-                    }
-                }
-                Field::Vector(x) => {
-                    let is_bytes = x.element_base == "uint8";
-                    if name == "CCSPlayerPawn.CCSPlayer_BuyServices" {
-                        if let Field::Serializer(s) = x.field_enum.as_ref() {
-                            x.count_id = (s.serializer.name == "SellbackPurchaseEntry_t").then_some(SELLBACK_COUNT);
-                        }
-                    }
-                    if let Ok(inner) = f.get_inner_mut(0) {
-                        match inner {
-                            Field::Serializer(s) => {
-                                for f in s.serializer.fields.iter_mut() {
-                                    if let Field::Value(v) = f {
-                                        push_segment(name, &v.name);
-                                        self.handle_prop(name, v, grenade_or_weapon);
-                                        name.truncate(name_len);
-                                    }
-                                }
-                                // Same fields again, named through the inner serializer and
-                                // with the parent's path (not including this vector's index).
-                                push_segment(name, &s.serializer.name);
-                                self.traverse_fields(&mut s.serializer.fields, name, depth, grenade_or_weapon);
-                            }
-                            Field::Value(x) => {
-                                x.vec_depth = Some(path_len as u8);
-                                x.vec_bytes = is_bytes;
-                                push_segment(name, &x.name);
-                                self.handle_prop(name, x, grenade_or_weapon);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
+}
+
+/// Walks the values of a serializer, and hands each to `visit` with its name and where it is.
+/// `name` and `path` hold those of the serializer being walked and are restored before returning;
+/// `depth` is the length of the field path to it.
+fn traverse_fields(
+    ser: &mut Serializer,
+    name: &mut String,
+    path: &mut String,
+    depth: usize,
+    visit: &mut dyn FnMut(&str, &str, &mut ValueField),
+) {
+    let (name_len, parent_len) = (name.len(), path.len());
+    // Field path of the current field: the parent's path plus its index.
+    let path_len = depth + 1;
+    for (f, segment) in ser.fields.iter_mut().zip(&ser.paths) {
+        push_segment(path, segment);
+        match f {
+            Field::Value(x) => {
+                push_segment(name, &x.name);
+                visit(name, path, x);
             }
-            name.truncate(name_len);
+            Field::Serializer(ser) => {
+                push_segment(name, &ser.serializer.name);
+                traverse_fields(&mut ser.serializer, name, path, path_len, visit);
+            }
+            Field::Pointer(ser) => {
+                push_segment(name, &ser.serializer.name);
+                traverse_fields(&mut ser.serializer, name, path, path_len, visit);
+            }
+            Field::Array(ser) => {
+                let is_bytes = ser.element_base == "uint8";
+                if let Field::Value(v) = ser.field_enum.as_mut() {
+                    // Element index sits right after the array field in the path
+                    v.vec_depth = Some(path_len as u8);
+                    v.vec_bytes = is_bytes;
+                    push_segment(name, &v.name);
+                    visit(name, path, v);
+                }
+            }
+            Field::Vector(x) => {
+                let is_bytes = x.element_base == "uint8";
+                if name == "CCSPlayerPawn.CCSPlayer_BuyServices" {
+                    if let Field::Serializer(s) = x.field_enum.as_ref() {
+                        x.count_id = (s.serializer.name == "SellbackPurchaseEntry_t").then_some(SELLBACK_COUNT);
+                    }
+                }
+                if let Ok(inner) = f.get_inner_mut(0) {
+                    match inner {
+                        Field::Serializer(s) => {
+                            let vector_len = path.len();
+                            for (f, segment) in s.serializer.fields.iter_mut().zip(&s.serializer.paths) {
+                                if let Field::Value(v) = f {
+                                    push_segment(name, &v.name);
+                                    push_segment(path, segment);
+                                    visit(name, path, v);
+                                    name.truncate(name_len);
+                                    path.truncate(vector_len);
+                                }
+                            }
+                            // Same fields again, named through the inner serializer and
+                            // with the parent's path (not including this vector's index).
+                            push_segment(name, &s.serializer.name);
+                            traverse_fields(&mut s.serializer, name, path, depth, visit);
+                        }
+                        Field::Value(x) => {
+                            x.vec_depth = Some(path_len as u8);
+                            x.vec_bytes = is_bytes;
+                            push_segment(name, &x.name);
+                            visit(name, path, x);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
+        name.truncate(name_len);
+        path.truncate(parent_len);
     }
 }
 
+/// Props that handle_prop gives ids of their own and get_propinfo tells apart by their place in
+/// the field path. They keep the name they have.
+fn has_ids_of_its_own(name: &str) -> bool {
+    name.contains("CEconItemAttribute.m_iRawValue32") || name.contains(".WeaponPurchaseCount_t.")
+}
+
 fn push_segment(name: &mut String, segment: &str) {
-    name.push('.');
+    if !name.is_empty() {
+        name.push('.');
+    }
     name.push_str(segment);
 }
 

@@ -220,11 +220,11 @@ pub fn _create_ge_tests() {
         "CBodyComponentBaseAnimGraph.m_vecX".to_string(),
         "CBodyComponentBaseAnimGraph.m_vecY".to_string(),
         "CBodyComponentBaseAnimGraph.m_vecZ".to_string(),
-        "CEconItemAttribute.m_bSetBonus".to_string(),
-        "CEconItemAttribute.m_flInitialValue".to_string(),
-        "CEconItemAttribute.m_iAttributeDefinitionIndex".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_bSetBonus".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_flInitialValue".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_iAttributeDefinitionIndex".to_string(),
         "CEconItemAttribute.m_iRawValue32".to_string(),
-        "CEconItemAttribute.m_nRefundableCurrency".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_nRefundableCurrency".to_string(),
         "m_MoveType".to_string(),
         "m_OriginalOwnerXuidHigh".to_string(),
         "m_OriginalOwnerXuidLow".to_string(),
@@ -600,11 +600,11 @@ pub fn _create_tests() {
         "CBodyComponentBaseAnimGraph.m_vecX".to_string(),
         "CBodyComponentBaseAnimGraph.m_vecY".to_string(),
         "CBodyComponentBaseAnimGraph.m_vecZ".to_string(),
-        "CEconItemAttribute.m_bSetBonus".to_string(),
-        "CEconItemAttribute.m_flInitialValue".to_string(),
-        "CEconItemAttribute.m_iAttributeDefinitionIndex".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_bSetBonus".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_flInitialValue".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_iAttributeDefinitionIndex".to_string(),
         "CEconItemAttribute.m_iRawValue32".to_string(),
-        "CEconItemAttribute.m_nRefundableCurrency".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_nRefundableCurrency".to_string(),
         "m_MoveType".to_string(),
         "m_OriginalOwnerXuidHigh".to_string(),
         "m_OriginalOwnerXuidLow".to_string(),
@@ -969,11 +969,11 @@ fn create_data() -> (DemoOutput, PropController, BTreeMap<String, Vec<GameEvent>
         "CBodyComponentBaseAnimGraph.m_vecX".to_string(),
         "CBodyComponentBaseAnimGraph.m_vecY".to_string(),
         "CBodyComponentBaseAnimGraph.m_vecZ".to_string(),
-        "CEconItemAttribute.m_bSetBonus".to_string(),
-        "CEconItemAttribute.m_flInitialValue".to_string(),
-        "CEconItemAttribute.m_iAttributeDefinitionIndex".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_bSetBonus".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_flInitialValue".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_iAttributeDefinitionIndex".to_string(),
         "CEconItemAttribute.m_iRawValue32".to_string(),
-        "CEconItemAttribute.m_nRefundableCurrency".to_string(),
+        "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_nRefundableCurrency".to_string(),
         "m_MoveType".to_string(),
         "m_OriginalOwnerXuidHigh".to_string(),
         "m_OriginalOwnerXuidLow".to_string(),
@@ -1405,7 +1405,7 @@ mod tests {
     #[test]
     fn CEconItemAttribute_m_nRefundableCurrency() {
         let prop = (
-            "CEconItemAttribute.m_nRefundableCurrency",
+            "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_nRefundableCurrency",
             PropColumn {
                 data: Some(I32(vec![
                     None,
@@ -5667,7 +5667,7 @@ mod tests {
     #[test]
     fn CEconItemAttribute_m_bSetBonus() {
         let prop = (
-            "CEconItemAttribute.m_bSetBonus",
+            "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_bSetBonus",
             PropColumn {
                 data: Some(Bool(vec![
                     None,
@@ -7760,7 +7760,7 @@ mod tests {
     #[test]
     fn CEconItemAttribute_m_flInitialValue() {
         let prop = (
-            "CEconItemAttribute.m_flInitialValue",
+            "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_flInitialValue",
             PropColumn {
                 data: Some(F32(vec![
                     None,
@@ -15105,7 +15105,7 @@ mod tests {
     #[test]
     fn CEconItemAttribute_m_iAttributeDefinitionIndex() {
         let prop = (
-            "CEconItemAttribute.m_iAttributeDefinitionIndex",
+            "m_AttributeManager.m_Item.m_NetworkedDynamicAttributes.m_Attributes.m_iAttributeDefinitionIndex",
             PropColumn {
                 data: Some(U32(vec![
                     None,
